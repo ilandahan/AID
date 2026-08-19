@@ -119,6 +119,29 @@ Calibration examples showing good and bad outputs.
 | **reflection-agent** | Quality evaluation | AGENT-PROMPT.md, SESSION-REVIEW-PROMPT.md |
 | **qa-validator-agent** | Task completion validation | AGENT-PROMPT.md |
 | **phase-review-agent** | Phase gate validation | AGENT-PROMPT.md, phase-prompts/*.md |
+| **prd-research-aggregator** | Synthesize Phase 0 research into structured brief | AGENT-PROMPT.md |
+| **prd-writer** | Draft PRD from research brief + templates | AGENT-PROMPT.md |
+| **prd-validator** | Validate PRD quality & traceability | AGENT-PROMPT.md |
+| **phase0-business-analyst** | Market sizing, value proposition, SWOT, opportunity scoring | AGENT-PROMPT.md |
+| **phase0-competitive-researcher** | Competitive landscape, feature matrices, positioning, gap analysis | AGENT-PROMPT.md |
+| **phase0-problem-validator** | Root cause analysis (5 Whys), JTBD, assumption mapping, severity | AGENT-PROMPT.md |
+| **phase0-stakeholder-mapper** | Stakeholder identification, Power/Interest grid, RACI, comms strategy | AGENT-PROMPT.md |
+| **phase0-go-nogo-assessor** | Feasibility (4 dimensions), risk matrix, Go/No-Go recommendation | AGENT-PROMPT.md |
+| **phase2-requirements-tracer** | Map PRD requirements → tech spec sections, coverage matrix | AGENT-PROMPT.md |
+| **phase2-trade-off-analyzer** | Evaluate architectural trade-offs from business/user lens | AGENT-PROMPT.md |
+| **phase2-techspec-pm-reviewer** | PM verdict on tech spec (APPROVE/CONDITIONS/REQUEST_CHANGES) | AGENT-PROMPT.md |
+| **phase3-contradiction-resolver** | Find + resolve PRD vs Tech Spec contradictions | AGENT-PROMPT.md |
+| **phase3-spec-consolidator** | Merge PRD + Tech Spec into unified consolidated spec | AGENT-PROMPT.md |
+| **phase3-epic-story-mapper** | Map PRD content → Epic/Story hierarchy with sizing | AGENT-PROMPT.md |
+| **phase3-coverage-verifier** | Verify 100% PRD + Tech Spec coverage in Epic/Story map | AGENT-PROMPT.md |
+| **phase4-sprint-planner** | Define sprint goals, select stories, set commitments | AGENT-PROMPT.md |
+| **phase4-intent-validator** | Validate code matches PRD business intent per task | AGENT-PROMPT.md |
+| **phase4-scope-guardian** | Detect scope creep and missing requirements per task | AGENT-PROMPT.md |
+| **phase4-sprint-reviewer** | Validate sprint outcomes vs commitments, velocity tracking | AGENT-PROMPT.md |
+| **phase5-uat-coordinator** | Design UAT test plan from user stories and personas | AGENT-PROMPT.md |
+| **phase5-acceptance-validator** | Validate every AC as MET/NOT_MET with evidence | AGENT-PROMPT.md |
+| **phase5-release-certifier** | GO/NO-GO release decision + polished release notes | AGENT-PROMPT.md |
+| **phase5-release-retrospective** | Post-release gap analysis, Phase 0 metrics check, lessons learned | AGENT-PROMPT.md |
 
 ---
 
@@ -132,6 +155,29 @@ Each agent should have a skill that tells the main agent when/how to spawn it:
 | qa-validator-agent | `.claude/skills/qa-validator/SKILL.md` (or hooks) |
 | phase-review-agent | `.claude/skills/phase-enforcement/SKILL.md` |
 | aid-test-agent | `.claude/commands/aid-test.md` |
+| prd-research-aggregator | `.claude/skills/aid-prd/SKILL.md` |
+| prd-writer | `.claude/skills/aid-prd/SKILL.md` |
+| prd-validator | `.claude/skills/aid-prd/SKILL.md` |
+| phase0-business-analyst | `.claude/skills/pre-prd-research/SKILL.md` |
+| phase0-competitive-researcher | `.claude/skills/pre-prd-research/SKILL.md` |
+| phase0-problem-validator | `.claude/skills/pre-prd-research/SKILL.md` |
+| phase0-stakeholder-mapper | `.claude/skills/aid-discovery/SKILL.md` |
+| phase0-go-nogo-assessor | `.claude/skills/aid-discovery/SKILL.md` |
+| phase2-requirements-tracer | `.claude/skills/aid-tech-spec/SKILL.md` |
+| phase2-trade-off-analyzer | `.claude/skills/aid-tech-spec/SKILL.md` |
+| phase2-techspec-pm-reviewer | `.claude/skills/aid-tech-spec/SKILL.md` |
+| phase3-contradiction-resolver | `.claude/skills/aid-impl-plan/SKILL.md` |
+| phase3-spec-consolidator | `.claude/skills/aid-impl-plan/SKILL.md` |
+| phase3-epic-story-mapper | `.claude/skills/aid-impl-plan/SKILL.md` |
+| phase3-coverage-verifier | `.claude/skills/aid-impl-plan/SKILL.md` |
+| phase4-sprint-planner | `.claude/skills/aid-development/SKILL.md` |
+| phase4-intent-validator | `.claude/skills/aid-development/SKILL.md` |
+| phase4-scope-guardian | `.claude/skills/aid-development/SKILL.md` |
+| phase4-sprint-reviewer | `.claude/skills/aid-development/SKILL.md` |
+| phase5-uat-coordinator | `.claude/skills/aid-qa-ship/SKILL.md` |
+| phase5-acceptance-validator | `.claude/skills/aid-qa-ship/SKILL.md` |
+| phase5-release-certifier | `.claude/skills/aid-qa-ship/SKILL.md` |
+| phase5-release-retrospective | `.claude/skills/aid-qa-ship/SKILL.md` |
 
 ---
 
