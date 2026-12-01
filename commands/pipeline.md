@@ -4,7 +4,7 @@ description: "Start or resume the automated development pipeline for the current
 
 # /pipeline — Start Automated Development Pipeline
 
-Initialize and start the automated development pipeline for the current task. The pipeline enforces a deterministic sequence: DEVELOP > CODE_REVIEW > TDD > TEST_REVIEW > PHASE_GATE > API_TESTS > E2E_TESTS > CERTIFICATION.
+Initialize and start the automated development pipeline for the current task. The pipeline enforces a deterministic sequence: DEVELOP > CODE_REVIEW > AR_DESIGN > TDD > AR_FUNCTION > VISUAL_QA > TEST_REVIEW > PHASE_GATE > AR_ACCEPTANCE > API_TESTS > E2E_TESTS > CERTIFICATION. Only VISUAL_QA and E2E_TESTS may be skipped (`--reason` required).
 
 ## Prerequisites
 
@@ -16,7 +16,7 @@ Initialize and start the automated development pipeline for the current task. Th
 1. **Check prerequisites** — verify phase and task context
 2. **Load config** — read `.aid/pipeline/config.json` (create with defaults if missing)
 3. **Check existing state** — if pipeline already running, offer resume/restart
-4. **Initialize state** — create `.aid/pipeline/state.json` with `current_step: "DEVELOP"`
+4. **Initialize state** — start the task with `gate.mjs --record DEVELOP --task <task_id>`, before any code is written. Pass `--session` only with the id the plan-execution hook gives; otherwise omit it (a wrong id makes the Stop hook treat the run as another session's, which, with `enforce_order: true`, skips the order check until this session writes source outside `.aid/`; without `enforce_order` another session's run is always exempt). `--record DEVELOP --task <id>` without `--session` clears the stored id, so a resumed task is then checked only once a session writes source outside `.aid/` (a read-only session is not blocked, unless its writes cannot be read: no Python, an unreadable transcript, or no session id in the Stop payload; see the skill's Known limits 14-15). The gate sets `current_task_id`, `session_id`, `pipeline_status: "running"` and fresh counters (also for a second task). From then on `gate.mjs` writes every field
 5. **Start pipeline** — begin executing the state machine
 
 ## Sub-Commands
@@ -24,10 +24,10 @@ Initialize and start the automated development pipeline for the current task. Th
 | Command | Action |
 |---------|--------|
 | `/pipeline` | Start or resume pipeline |
-| `/pipeline resume` | Resume from escalation, reset current step counter |
-| `/pipeline override [reason]` | Skip escalated step with justification |
-| `/pipeline reset` | Reset all counters, restart from DEVELOP |
-| `/pipeline abort` | Stop pipeline entirely |
+| `/pipeline resume` | Resume after the user resolves the escalation (`! node ".../gate.mjs" --resolve "..."`, shown to the user, never run by the agent) |
+| `/pipeline override [reason]` | Continue past the escalated step: the user runs the `! node ".../gate.mjs" --resolve "accept: <reason>"` line (shown to the user, never run by the agent) |
+| `/pipeline reset` | Restart from DEVELOP: `gate.mjs --record DEVELOP` resets code_review, test_fix, test_review and ar_design; api_fix, e2e_fix, phase_gate_reexamine and visual_qa are kept |
+| `/pipeline abort` | Stop pipeline entirely: the user resolves with a note starting with "abort" (status becomes `aborted`) |
 
 ## What Happens
 

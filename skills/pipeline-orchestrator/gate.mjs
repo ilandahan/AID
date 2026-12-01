@@ -1,5 +1,12 @@
 #!/usr/bin/env node
-// gate.mjs — the scored-step gate, in CODE.
+// gate.mjs — the pipeline gate, in CODE: scores the reviewed steps, owns the step ORDER (T22),
+// records every step (--step / --record), and is the only writer of a completed run.
+//
+// @file skills/pipeline-orchestrator/gate.mjs
+// @description Decides scored reviews, enforces the step order, records every step, certifies a run.
+// @related hooks/dev-pipeline-gate.sh (Stop hook: calls --check-complete, blocks on ESCALATION.json)
+// @related hooks/plan-execution-pipeline.sh (tells the agent which gate commands to run)
+// @related skills/pipeline-orchestrator/SKILL.md "Known limits (T22)"
 //
 // WHY THIS EXISTS: the gate used to be prose in SKILL.md ("compare scores.overall against
 // config.thresholds.code_review_pass; after N cycles still below threshold → ESCALATE"), executed by
@@ -19,12 +26,16 @@
 //   node gate.mjs --resolve "<how it was resolved>" [--root <repo>]   # the USER runs this, as a `!`
 //                                                                     # line; an agent never does (E4)
 //   node gate.mjs --should-spawn-dual --step CODE_REVIEW [--round N] [--prev-score X] [--root <repo>]
+//   node gate.mjs --record <STEP> [--result R] [--reason "<why>"] [--root <repo>]   # T22: unscored steps
+//   node gate.mjs --record DEVELOP --task <id> [--session <sid>]                     # T22: start a task
+//   node gate.mjs --check-complete [--before <STEP>] [--if-enforced] [--root <repo>] # T22: read-only
 //
 // Exit codes (the contract the orchestrator and the hook rely on):
 //   0 = PASS      advance to the next step
 //   1 = FIX       below threshold, iterations remain → run the fix step and re-review
 //   2 = ESCALATE  below threshold with iterations exhausted → STOP and ask the human
-//   3 = usage/data error (never silently treated as a pass)
+//   3 = usage/data error, or (enforce_order) refused out of order; nothing written, never a pass
+//   4 = (--check-complete only) no DEVELOP recorded for this task yet
 //
 // --should-spawn-dual has its OWN exit contract (0 = spawn two reviewers, 1 = spawn one, 3 = usage
 // error) — never conflate with the PASS/FIX/ESCALATE/ERROR contract above.
@@ -44,12 +55,162 @@ const RESOLVE_CMD =
   `The user records the decision by running this line at the Claude Code prompt: ${RESOLVE_LINE} ` +
   "Show this line to the user. Never run it yourself and never resolve the escalation on the user's behalf. ";
 
+// T22: how the user's note is read (classifyResolve). Shown in every text the user decides from.
+const DECISION_KEYWORDS =
+  "Start the note with \"accept\" to continue past this step, or with \"abort\" or \"stop\" to end the run; " +
+  "any other note keeps working, with a fresh set of rounds for the step (a cost brake keeps its round count). ";
+
 export const STEP_CONFIG = {
   CODE_REVIEW: { threshold: "code_review_pass", counter: "code_review" },
   TEST_REVIEW: { threshold: "test_review_pass", counter: "test_review" },
   VISUAL_QA: { threshold: "visual_qa_pass", counter: "visual_qa" },
   PHASE_GATE: { threshold: null, counter: "phase_gate_reexamine" },
 };
+
+// ── T22: the step ORDER, in code ──
+// WHY: the order lived in SKILL.md prose and decide() never read step_history, so PHASE_GATE passed on
+// an empty history and a cooperating agent could skip, reorder or finish early with nothing noticing.
+// These are state checks for that agent (a C control): hand-forged rows are out of scope (K1-K3).
+// Active only when the project config says `enforce_order: true` (config.default.json does). Configs
+// and fixtures without the key get no order checks; the few deliberate changes that also reach them
+// are listed in SKILL.md, "Also changed for projects WITHOUT enforce_order".
+export const ORDER = [
+  "DEVELOP", "CODE_REVIEW", "AR_DESIGN", "TDD", "AR_FUNCTION", "VISUAL_QA", "TEST_REVIEW",
+  "PHASE_GATE", "AR_ACCEPTANCE", "API_TESTS", "E2E_TESTS", "CERTIFICATION",
+];
+export const SKIPPABLE = new Set(["VISUAL_QA", "E2E_TESTS"]);
+// Results that let the NEXT step run. GAP, FAIL, FIX, ESCALATE and ERROR do not.
+const SATISFIES = new Set(["PASS", "DONE", "SKIPPED", "RESOLVED_ACCEPT"]);
+// Where a FIX/FAIL sends the work (SKILL.md step table); each fix step returns to its key.
+export const FIX_OF = {
+  CODE_REVIEW: "FIX_CODE", TDD: "FIX_TESTS", VISUAL_QA: "FIX_VISUAL", TEST_REVIEW: "FIX_TEST_CODE",
+  API_TESTS: "FIX_API_TESTS", E2E_TESTS: "FIX_E2E_TESTS",
+};
+// A re-review of these after a FIX needs its fix row first (review -> fix -> review).
+const ALTERNATES = new Set(["CODE_REVIEW", "TEST_REVIEW", "VISUAL_QA"]);
+// Results after which a scored review must be fixed (FIX_*) before it is scored again.
+const NEEDS_FIX_RESULTS = ["FIX", "RESOLVED_RETRY"];
+// Results that mean a step was attempted: after one, the step can no longer be SKIPPED.
+const ATTEMPT_RESULTS = ["FAIL", "FIX", "ESCALATE", "RESOLVED_RETRY"];
+// --record vocabularies. Scored steps go through --step; VISUAL_QA only records a reasoned skip.
+export const RECORD_RESULTS = {
+  // AR_* ESCALATE (with --reason): a halted autoresearch run (restore failed, rubric tampered, round cap)
+  // opens an escalation for the user instead of being recorded as done.
+  DEVELOP: ["DONE"], AR_DESIGN: ["DONE", "ESCALATE"], AR_FUNCTION: ["DONE", "ESCALATE"],
+  AR_ACCEPTANCE: ["PASS", "GAP", "ESCALATE"],
+  TDD: ["PASS", "FAIL"], API_TESTS: ["PASS", "FAIL"], E2E_TESTS: ["PASS", "FAIL", "SKIPPED"],
+  VISUAL_QA: ["SKIPPED"], CERTIFICATION: ["PASS"],
+  SELF_REVIEW: ["PASS", "FAIL", "DONE"], DESIGN_REVIEW: ["PASS", "FAIL", "DONE"],
+  ...Object.fromEntries(Object.values(FIX_OF).map((f) => [f, ["DONE"]])),
+};
+const FAIL_COUNTER = { TDD: "test_fix", API_TESTS: "api_fix", E2E_TESTS: "e2e_fix" };
+// AR_ACCEPTANCE GAPs count toward max_acceptance_rounds: the outer bound on GAP -> DEVELOP -> ... loops.
+// Not an inner counter, so a new DEVELOP keeps it (that is what makes it a bound).
+const GAP_COUNTER = { AR_ACCEPTANCE: "ar_acceptance_rounds" };
+// Reset by every --record DEVELOP (SKILL.md "Update State on Transitions"); phase_gate_reexamine and visual_qa persist.
+const INNER_COUNTERS = ["code_review", "test_fix", "test_review", "ar_design"];
+
+/** A task id or session id that may become a path segment or be compared: a plain name, no "..". */
+export const PLAIN_NAME = /^[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}$/;
+
+/** The task a row belongs to: the same expression recordDecision stamps rows with. */
+export const taskOf = (state) => state?.current_task_id ?? state?.task_id ?? null;
+
+/** Counters of THIS task: stamped with another task -> all 0. A missing stamp is the same task. */
+export function iterationsFor(state) {
+  const it = state?.iterations && typeof state.iterations === "object" ? state.iterations : {};
+  const stamp = state?.iterations_task_id;
+  return stamp != null && stamp !== taskOf(state) ? {} : it;
+}
+
+/** Gate-stamped, non-ERROR rows of this task from its latest DEVELOP (inclusive). No DEVELOP -> []. */
+export function orderWindow(state) {
+  const task = taskOf(state);
+  const rows = (Array.isArray(state?.step_history) ? state.step_history : []).filter(
+    (h) => h?.recorded_by === "gate.mjs" && (h.task_id ?? null) === task && h.result !== "ERROR",
+  );
+  const dev = rows.map((h) => h.step).lastIndexOf("DEVELOP");
+  return dev === -1 ? [] : rows.slice(dev);
+}
+
+const lastIndexOfStep = (rows, step) => rows.map((h) => h.step).lastIndexOf(step);
+
+/**
+ * Row index of each ORDER step that counts, walking the chain: a step counts only when its LAST row
+ * satisfies AND comes after its predecessor's row. So re-running an upstream step (a re-review after
+ * CERTIFICATION) invalidates every step after it instead of leaving stale PASS rows that still count.
+ */
+function chainIndex(rows) {
+  const at = {};
+  let prev = -1;
+  for (const step of ORDER) {
+    const i = lastIndexOfStep(rows, step);
+    const h = rows[i];
+    if (!h || i < prev || !SATISFIES.has(h.result) || (h.result === "SKIPPED" && !SKIPPABLE.has(step))) break;
+    at[step] = i;
+    prev = i;
+  }
+  return at;
+}
+
+/**
+ * Why `step` may not run now, or null. Only the immediate predecessor is checked: it was itself
+ * checked when it was recorded. DEVELOP restarts the chain; steps outside ORDER are not checked.
+ */
+export function orderViolation(state, step) {
+  const i = ORDER.indexOf(step);
+  if (i <= 0) return null;
+  const rows = orderWindow(state);
+  const pred = ORDER[i - 1];
+  if (!(pred in chainIndex(rows))) {
+    if (pred === "DEVELOP") return `${step} needs a DEVELOP recorded for task ${taskOf(state)} first`;
+    return `${step} needs ${pred} passed since the last DEVELOP of task ${taskOf(state)} ` +
+      "(after the steps before it: re-running an earlier step means the later ones run again)";
+  }
+  // A FIX of PHASE_GATE or a GAP of AR_ACCEPTANCE sends the work back to DEVELOP: no re-score first.
+  const own = lastIndexOfStep(rows, step);
+  if (own !== -1 && nextStep(step, rows[own].result) === "DEVELOP") {
+    return `${step} needs a new DEVELOP after its ${rows[own].result}`;
+  }
+  if (ALTERNATES.has(step)) {
+    const last = own;
+    // A retry after a capped or cost-braked review follows a below-threshold score: fixes first, too.
+    if (last !== -1 && NEEDS_FIX_RESULTS.includes(rows[last].result) && lastIndexOfStep(rows, FIX_OF[step]) < last) {
+      return `${step} needs ${FIX_OF[step]} recorded after its last ${rows[last].result}`;
+    }
+  }
+  return null;
+}
+
+/** What is still missing for this task: steps of ORDER (the first `upTo`) and the frozen brief. */
+export function incompleteItems(root, state, upTo = ORDER.length) {
+  const rows = orderWindow(state);
+  const at = chainIndex(rows);
+  const out = ORDER.slice(0, upTo).filter((s) => !(s in at));
+  const task = taskOf(state);
+  // Same rule as the Stop hook: no "..", no hidden or odd names in a path segment.
+  const safe = task != null && PLAIN_NAME.test(String(task));
+  if (!safe || !existsSync(join(root, ".aid/pipeline", String(task), "brief.md"))) {
+    out.push(`brief.md missing (.aid/pipeline/${task ?? "<no task id>"}/brief.md)`);
+  }
+  return out;
+}
+
+/** The step the gate writes as current_step after this result, or null to leave it unchanged. */
+export function nextStep(step, result) {
+  if (result === "ESCALATE") return "ESCALATED";
+  // "keep working": PHASE_GATE and AR_ACCEPTANCE are reworked through a new DEVELOP; the rest re-run.
+  if (result === "RESOLVED_RETRY") {
+    if (step === "PHASE_GATE" || step === "AR_ACCEPTANCE") return "DEVELOP";
+    return ORDER.includes(step) ? step : null;
+  }
+  if (step.startsWith("FIX_")) return Object.keys(FIX_OF).find((k) => FIX_OF[k] === step) ?? null;
+  if (result === "FIX" || result === "FAIL") return step === "PHASE_GATE" ? "DEVELOP" : FIX_OF[step] ?? null;
+  if (result === "GAP") return "DEVELOP";
+  const i = ORDER.indexOf(step);
+  if (i === -1 || !SATISFIES.has(result)) return null;
+  return ORDER[i + 1] ?? "DONE";
+}
 
 /**
  * Is there a CRITICAL security finding anywhere in this review?
@@ -158,16 +319,21 @@ export function decide({ step, scores, config, iterationsUsed = 0 }) {
       why: `critical security finding — auto_fail_on_critical_security is set, so this escalates regardless of the ${overall} composite` };
   }
 
-  if (overall >= threshold) {
+  // T22 C5: a visual reviewer's verdict FAIL vetoes a passing number (SKILL.md, VISUAL_QA exit-code table), through the normal
+  // below-threshold path so it ends in ESCALATE at the cap. VISUAL_QA only: CODE_REVIEW reviewers send
+  // `verdict` with another meaning. Under enforce_order only, so old configs keep their behaviour.
+  const veto = step === "VISUAL_QA" && config?.enforce_order === true && scores?.verdict === "FAIL";
+  if (overall >= threshold && !veto) {
     return { result: "PASS", exit: 0, cap, iterationsUsed, overall, threshold,
       why: `${overall} >= ${threshold}` };
   }
+  const below = veto ? `verdict FAIL (the ${overall} composite does not override it)` : `${overall} < ${threshold}`;
   if (iterationsUsed >= cap) {
     return { result: "ESCALATE", exit: 2, cap, iterationsUsed, overall, threshold,
-      why: `${overall} < ${threshold} after ${iterationsUsed} of ${cap} fix cycle(s) — iterations exhausted, this is NOT a pass` };
+      why: `${below} after ${iterationsUsed} of ${cap} fix cycle(s) — iterations exhausted, this is NOT a pass` };
   }
   return { result: "FIX", exit: 1, cap, iterationsUsed, overall, threshold,
-    why: `${overall} < ${threshold}; ${cap - iterationsUsed} fix cycle(s) left` };
+    why: `${below}; ${cap - iterationsUsed} fix cycle(s) left` };
 }
 
 /**
@@ -195,6 +361,71 @@ export function logLoopEvent(payload, root = process.cwd()) {
 }
 
 /**
+ * T22: `--record DEVELOP --task <id> [--session <sid>]` starts a task. The gate, not a hand edit, sets
+ * current_task_id and session_id. Another task id starts from zero counters (stamped with the new id),
+ * which also clears counters left by a pre-3.1.2 state.json that carried no stamp.
+ * @param {object} state  the state.json object, changed in place
+ * @param {{task: string, session?: string|null}} start
+ */
+function startTask(state, { task, session }) {
+  const otherTask = state.current_task_id !== task;
+  if (otherTask) {
+    state.iterations = {};
+    state.iterations_task_id = task;
+  }
+  state.current_task_id = task;
+  // A task (re)started without --session must not keep an older session id: the Stop hook would read
+  // the run as "another session's" and skip the order check for the session doing the work (a task
+  // resumed after /clear or the next day records DEVELOP without the new id).
+  if (session) state.session_id = session;
+  else delete state.session_id;
+  state.pipeline_status = "running";
+}
+
+/** A changed run no longer matches a CERTIFICATION stamp: drop it so the Stop hook re-checks. */
+function clearCompletionStamp(state) {
+  delete state.completed_by;
+  delete state.completed_at;
+}
+
+/**
+ * T22: the status and counter rules one recorded row applies, in order. Pure on `state`.
+ * WHY one function: recordDecision is the single writer of state.json; keeping these rules here
+ * keeps that writer short and puts every T22 status transition in one place.
+ */
+function applyTransitions(state, { step, decision, enforced, task, counter }) {
+  // "keep working" after an escalation: fresh rounds for the step (a cost brake keeps its counter).
+  if (decision.result === "RESOLVED_RETRY" && counter && !decision.keep_counter) state.iterations[counter] = 0;
+  if (step === "DEVELOP" && decision.result === "DONE") {
+    for (const k of INNER_COUNTERS) state.iterations[k] = 0;
+    state.iterations_task_id = task;
+    // A new DEVELOP starts a new run: a previous CERTIFICATION's stamp or an abort no longer describes it.
+    if (state.pipeline_status === "completed" || state.pipeline_status === "aborted") state.pipeline_status = "running";
+    clearCompletionStamp(state);
+  }
+  // An ERROR row (unusable input, e.g. `--step CODE_REVIEW --scores '{}'`) is not an event of the run: the
+  // order window reads it as "has not run", so it must not re-open a certified run or change its status.
+  if (enforced && decision.result !== "ERROR") {
+    if (step === "PHASE_GATE" && (decision.result === "PASS" || decision.result === "RESOLVED_ACCEPT")) Object.assign(state.iterations, { api_fix: 0, e2e_fix: 0 });
+    const next = nextStep(step, decision.result);
+    if (next) state.current_step = next;
+    // Anything recorded after CERTIFICATION means the run changed: the stamp no longer describes it.
+    if (step !== "CERTIFICATION" && state.pipeline_status === "completed") {
+      state.pipeline_status = "running";
+      clearCompletionStamp(state);
+    }
+    if (decision.result === "ESCALATE") state.pipeline_status = "escalated";
+    // C3 refuses every write while an escalation is open, so a write here comes after the user's decision.
+    else if (state.pipeline_status === "escalated") state.pipeline_status = "running";
+    if (decision.result === "RESOLVED_ABORT") state.pipeline_status = "aborted";
+  }
+  // T22 C6: the only writer of `completed` (main() refuses CERTIFICATION unless the chain is complete).
+  if (step === "CERTIFICATION" && decision.result === "PASS") {
+    Object.assign(state, { pipeline_status: "completed", completed_by: "gate.mjs", completed_at: new Date().toISOString() });
+  }
+}
+
+/**
  * Record a gate decision in state.json so the round count is owned by the gate, not the agent.
  *
  * WHY: the SKILL.md prose told the agent to "increment the code_review counter on FIX". In demo/saas
@@ -203,7 +434,7 @@ export function logLoopEvent(payload, root = process.cwd()) {
  * agent must count toward is decorative. Now the gate increments on FIX and appends a step_history
  * row for every non-ERROR decision. Never fatal: a bookkeeping failure must not change the exit code.
  */
-export function recordDecision(root, { step, decision, scores, review = null, costLimits = null }) {
+export function recordDecision(root, { step, decision, scores, review = null, costLimits = null, enforced = false, reason = null, start = null }) {
   try {
     // T21 fix-1: charge the ledger FIRST, before state.json is read, so no shape of state.json
     // (null, 5, unparsable) can make a later throw skip the charge.
@@ -220,6 +451,7 @@ export function recordDecision(root, { step, decision, scores, review = null, co
     const statePath = join(root, ".aid/pipeline/state.json");
     let state = existsSync(statePath) ? JSON.parse(readFileSync(statePath, "utf8")) : {};
     if (!state || typeof state !== "object" || Array.isArray(state)) state = {};
+    if (start) startTask(state, start);
     // T17-20 (I-23, G5-X1): the review result and its cost are written by the gate, in this same
     // write, never by an agent. `review` is null for steps that are not scored reviews.
     if (review) {
@@ -238,21 +470,31 @@ export function recordDecision(root, { step, decision, scores, review = null, co
         state.last_review_result.result = "ESCALATE";
       }
     }
-    const counter = STEP_CONFIG[step]?.counter;
+    // T22 C4: counters stamped with another task start this task at 0 (a missing stamp = same task).
+    const task = taskOf(state);
+    if (state.iterations_task_id != null && state.iterations_task_id !== task) {
+      state.iterations = {};
+      state.iterations_task_id = task;
+    }
+    const counter = STEP_CONFIG[step]?.counter ?? FAIL_COUNTER[step] ?? GAP_COUNTER[step];
     state.iterations ??= {};
-    if (decision.result === "FIX" && counter) {
+    if ((decision.result === "FIX" || decision.result === "FAIL" || decision.result === "GAP") && counter) {
       state.iterations[counter] = Number(state.iterations[counter] ?? 0) + 1;
     }
+    applyTransitions(state, { step, decision, enforced, task, counter });
     state.step_history ??= [];
     state.step_history.push({
       step,
+      // T22: only rows stamped by the gate count toward the order checks; hand-written rows do not.
+      recorded_by: "gate.mjs",
+      ...(reason ? { reason } : {}),
       // WHICH TASK PRODUCED THIS (2026-09-06). step_history is one accumulating array per project and
       // carried no per-entry identity, so the dashboard loader could only attribute the WHOLE array to
       // whatever task_id state.json named at ingest time. Measured consequence: demo/saas's 36 entries
       // were rewritten under each new task in turn, leaving 259 surplus rows — 34% of pipeline_steps —
       // with four task_ids holding the identical series at identical timestamps. Same expression main()
       // already passes to logLoopEvent, deliberately, so there is one source of identity and not two.
-      task_id: state.current_task_id ?? state.task_id ?? null,
+      task_id: taskOf(state),
       result: decision.result,
       scores: scores ?? {},
       timestamp: new Date().toISOString(),
@@ -276,8 +518,10 @@ export function recordDecision(root, { step, decision, scores, review = null, co
     writeFileSync(statePath, `${JSON.stringify(state, null, 2)}
 `);
     return state;
-  } catch {
-    return null; // bookkeeping must never become a new failure mode for the gate
+  } catch (err) {
+    // Bookkeeping must never become a new failure mode for the gate, but its cause is never hidden.
+    console.error(`gate: recordDecision failed: ${err?.message ?? err}`);
+    return null;
   }
 }
 
@@ -502,18 +746,32 @@ export function escalationPath(root) {
   return join(root, ESCALATION_FILE);
 }
 
-/** Is there an unresolved escalation? The Stop hook blocks on this. */
-export function openEscalation(root) {
+/**
+ * The one reader of ESCALATION.json. A corrupt (unparseable) file counts as OPEN: failing open would let a
+ * parse error dismiss a quality escalation, the one direction that must never happen silently.
+ * @param {string} root project root
+ * @param {boolean} nonObjectIsCorrupt also treat valid JSON that is not an object (null, [], "x") as corrupt
+ *   and open (T22, enforce_order paths); false keeps the pre-T22 reading (such a file is closed)
+ * @returns {object|null} the open (or corrupt-open) escalation, or null when nothing is open
+ */
+function readEscalation(root, nonObjectIsCorrupt) {
   const p = escalationPath(root);
   if (!existsSync(p)) return null;
+  let e;
   try {
-    const e = JSON.parse(readFileSync(p, "utf8"));
-    return e?.status === "open" ? e : null;
+    e = JSON.parse(readFileSync(p, "utf8"));
   } catch {
-    // A corrupt escalation file counts as OPEN. Failing open here would let a parse error dismiss a
-    // quality escalation, which is the one direction that must never happen silently.
     return { status: "open", step: "?", why: "escalation file is unreadable — treating as open", corrupt: true };
   }
+  if (nonObjectIsCorrupt && (!e || typeof e !== "object" || Array.isArray(e))) {
+    return { status: "open", step: "?", why: "escalation file is not a JSON object — treating as open", corrupt: true };
+  }
+  return e?.status === "open" ? e : null;
+}
+
+/** Is there an unresolved escalation? Pre-T22 reading (legacy --check-escalation, callers that predate T22). */
+export function openEscalation(root) {
+  return readEscalation(root, false);
 }
 
 function writeEscalation(root, payload) {
@@ -750,8 +1008,10 @@ export function mergeReviews(reviews) {
 
   if (present.length === 1) {
     const only = present[0];
+    // T22 C5: a reviewer with a FAIL verdict but no number still vetoes; dropping it would lose the veto.
+    const anyFail = reviews.some((r) => r?.verdict === "FAIL");
     const soloCap = minCap(capFromFindings(collectFindings(only)), capFromSummary(only));
-    return { ...only, overall: Math.min(only.overall, soloCap ?? 10), reviewers_used: 1,
+    return { ...only, ...(anyFail ? { verdict: "FAIL" } : {}), overall: Math.min(only.overall, soloCap ?? 10), reviewers_used: 1,
       reviewers: [{ overall: only.overall }], spread: null,
       findings: collectFindings(only), critical_security: hasCriticalSecurity(only),
       cap: soloCap,
@@ -786,8 +1046,13 @@ export function mergeReviews(reviews) {
 
   const overall = Math.round(Math.min(mean, cap ?? 10) * 100) / 100;
 
+  // T22 C5: a verdict survives the merge, FAIL if either reviewer says FAIL, else a dual VISUAL_QA
+  // round would escape the verdict veto.
+  const verdict = a.verdict === "FAIL" || b.verdict === "FAIL" ? "FAIL" : a.verdict ?? b.verdict;
+
   return {
     ...dims,
+    ...(verdict !== undefined ? { verdict } : {}),
     overall,
     cap,
     critical_security: hasCriticalSecurity(a) || hasCriticalSecurity(b),
@@ -843,10 +1108,42 @@ export function unionFindings(a, b) {
   return [...seen.values()];
 }
 
+
+/**
+ * enforce_order from a loaded config, without exiting: "on" (true), "off" (absent or false) or "err" (any
+ * other value: "true", 1, null). The same three answers as _enforce_mode in hooks/dev-pipeline-gate.sh.
+ * WHY one reader: enforcedOf and --check-escalation must not disagree on what a non-boolean flag means.
+ */
+function enforceModeOf(config) {
+  const v = config?.enforce_order;
+  if (v === true) return "on";
+  return v === undefined || v === false ? "off" : "err";
+}
+
+/** enforce_order from a loaded config. A non-boolean ("true", 1) is a config error, not "off". */
+function enforcedOf(config) {
+  const mode = enforceModeOf(config);
+  if (mode === "err") {
+    console.error(`gate: enforce_order must be true or false in .aid/pipeline/config.json, got ${JSON.stringify(config?.enforce_order)}`);
+    process.exit(3);
+  }
+  return mode === "on";
+}
+
 // ── CLI ──
 function arg(name) {
   const i = process.argv.indexOf(`--${name}`);
   return i === -1 ? undefined : process.argv[i + 1];
+}
+/**
+ * arg() for the flags T22 added (--record, --result, --reason, --task, --session, --before): a value that is
+ * itself a flag counts as absent, so `--reason --root X` does not store "--root" as the reason.
+ * WHY not in arg(): the flags older than T22 keep their reading (`--round "--2"` is a usage error, exit 3;
+ * `--root "--x"` is a path), because behaviour without enforce_order must not change.
+ */
+function argNoFlag(name) {
+  const v = arg(name);
+  return typeof v === "string" && v.startsWith("--") ? undefined : v;
 }
 const has = (name) => process.argv.includes(`--${name}`);
 
@@ -854,7 +1151,20 @@ function main() {
   const root = arg("root") ?? process.cwd();
 
   if (has("check-escalation")) {
-    const e = openEscalation(root);
+    // With enforce_order, agree with the order guard (a non-object file is open). Only a legacy project (no
+    // config.json, or the flag absent or false) keeps the pre-T22 answer. A config that cannot be read or
+    // carries a non-boolean flag is "err" and read strictly, as the Stop hook's _enforce_mode does (W1-5).
+    // This verb only answers the question, so it does not exit 3 on "err" the way enforcedOf does.
+    const cfgPath = join(root, ".aid/pipeline/config.json");
+    let mode = "off";
+    if (existsSync(cfgPath)) {
+      try {
+        mode = enforceModeOf(JSON.parse(readFileSync(cfgPath, "utf8")));
+      } catch {
+        mode = "err";
+      }
+    }
+    const e = mode === "off" ? openEscalation(root) : guardEscalation(root);
     if (!e) {
       console.log("gate: no open escalation");
       process.exit(0);
@@ -886,6 +1196,7 @@ function main() {
       process.exit(3);
     }
     const cfg = JSON.parse(readFileSync(cfgPath, "utf8"));
+    if (enforcedOf(cfg)) refuseIfEscalated(root);   // never overwrite an open escalation (e.g. a cost brake)
     const r = checkBriefScope({ text: readFileSync(briefPath, "utf8"), config: cfg });
     console.log(`gate: BRIEF_SCOPE -> ${r.result} (${r.why})`);
 
@@ -950,7 +1261,7 @@ function main() {
         process.exit(3);
       }
     }
-    const iterationsUsed = Number(state?.iterations?.[spec.counter] ?? 0);
+    const iterationsUsed = Number(iterationsFor(state)?.[spec.counter] ?? 0);
     const roundArg = arg("round");
     // An explicitly-supplied, malformed --round is a usage error, not "invalid round -> spawn
     // one" — those must stay distinguishable so `$?` alone tells a caller which one happened.
@@ -967,7 +1278,7 @@ function main() {
       : mostRecentScore({
           stepHistory: state.step_history,
           step,
-          taskId: state?.current_task_id ?? state?.task_id ?? null,
+          taskId: taskOf(state),
         });
     const threshold = config?.thresholds?.[spec.threshold];
     const r = shouldSpawnDual({ round, prevScore, threshold, config });
@@ -975,23 +1286,15 @@ function main() {
     process.exit(r.dual ? 0 : 1);
   }
 
-  if (has("resolve")) {
-    const how = arg("resolve");
-    if (!how) {
-      console.error("gate: --resolve needs a reason (what changed, or why it is accepted)");
-      process.exit(3);
-    }
-    const p = escalationPath(root);
-    if (!existsSync(p)) {
-      console.error("gate: nothing to resolve");
-      process.exit(3);
-    }
-    const e = JSON.parse(readFileSync(p, "utf8"));
-    if (e.cost_brake === true) resetCost(root);
-    writeEscalation(root, { ...e, status: "resolved", resolved_how: how, resolved_at: new Date().toISOString() });
-    console.log("gate: escalation resolved");
-    process.exit(0);
-  }
+  if (has("resolve")) resolveEscalation(root, arg("resolve"));
+
+  // T22 C6: read-only. Exit 0 = every step since the last DEVELOP and the brief are in place.
+  // T22 C7 (the Stop hook's call): --before <STEP> checks only the steps ahead of STEP;
+  // --if-enforced exits 0 when the project config does not set enforce_order (legacy projects);
+  // exit 4 = no DEVELOP recorded for this task yet, so there is no work to validate.
+  if (has("check-complete")) checkComplete(root);
+
+  if (has("record")) recordStep(root);
 
   const step = arg("step");
   const rawScores = arg("scores");
@@ -1051,13 +1354,30 @@ function main() {
   }
   // T21 fix-1: an unparsable state.json used to crash here (exit 1 = FIX) before any charge.
   let state = {};
+  let stateError = null;
   try {
     state = existsSync(statePath) ? JSON.parse(readFileSync(statePath, "utf8")) : {};
-  } catch {
-    // treated as empty; recordDecision still charges the ledger
+  } catch (err) {
+    stateError = err;   // legacy: treated as empty, and recordDecision still charges the ledger
+    console.error(`gate: state.json is not valid JSON (${err.message})`);
+  }
+  // T22 C1/C3: refused before anything is charged or written, so a refusal never refreshes state.json.
+  const enforced = enforcedOf(config);
+  // A state.json that parses but is not an object is as unreadable as one that does not parse.
+  if (enforced && !stateError && (!state || typeof state !== "object" || Array.isArray(state))) {
+    stateError = new Error("state.json is not an object");
+  }
+  if (enforced && stateError) {
+    // The order check would read an empty history and blame a missing DEVELOP: say the real cause.
+    console.error("gate: refused: the step order cannot be checked against an unreadable state.json. Nothing was recorded.");
+    process.exit(3);
+  }
+  if (enforced) {
+    refuseIfNotActive(root, state, step);
+    refuseIfOutOfOrder(state, step);
   }
   const counter = STEP_CONFIG[step]?.counter;
-  const iterationsUsed = Number(state?.iterations?.[counter] ?? 0);
+  const iterationsUsed = Number(iterationsFor(state)?.[counter] ?? 0);
 
   let d = decide({ step, scores, config, iterationsUsed });
   // RECORD FIRST, THEN EXIT (2026-09-04). These two lines used to be the other way round, so an
@@ -1075,7 +1395,13 @@ function main() {
   let costBrake = false;
   if (!has("dry-run")) {
     const lim = costLimitsFor(config);
-    const recorded = recordDecision(root, { step, decision: d, scores, review, costLimits: lim });
+    const recorded = recordDecision(root, { step, decision: d, scores, review, costLimits: lim, enforced });
+    if (!recorded) {
+      console.error("gate: could not write state.json - no step_history row for this decision; " +
+        "the next step will be refused as out of order");
+      // Enforced, a lost row is never reported as a pass: exit 3 like --record (the ledger is already charged).
+      if (enforced) process.exit(3);
+    }
     // T21: the $ brake, in code. total = max(ledger, state.cost), the same total recordDecision used
     // to write ESCALATE into state.json (T21 fix-2); recomputed here so a failed state write still
     // brakes from the ledger. At or over max_per_run_usd the run ESCALATES through the escalation file.
@@ -1084,7 +1410,7 @@ function main() {
       const why = costBrakeWhy(total, lim);
       if (why) {
         costBrake = true;
-        d = { ...d, result: "ESCALATE", exit: 2, why };
+        d = { ...d, braked_result: d.result, result: "ESCALATE", exit: 2, why };
       } else if (total >= lim.warn) {
         console.log(`gate: cost warning: $${total.toFixed(2)} >= warn $${lim.warn} (brake at $${lim.max})`);
       }
@@ -1103,7 +1429,7 @@ function main() {
   logLoopEvent({
     loop: 2,
     event: "gate",
-    task_id: state?.current_task_id ?? state?.task_id ?? null,
+    task_id: taskOf(state),
     step,
     result: d.result,
     score: d.overall ?? null,
@@ -1118,32 +1444,446 @@ function main() {
   }, root);
   if (d.result === "ERROR") process.exit(3);
 
-  if (d.result === "ESCALATE" && !has("dry-run")) {
-    const p = writeEscalation(root, {
-      status: "open",
-      step,
-      result: d.result,
-      overall: d.overall ?? null,
-      threshold: d.threshold ?? null,
-      iterations_used: d.iterationsUsed,
-      cap: d.cap,
-      why: d.why,
-      scores,
-      opened_at: new Date().toISOString(),
-      ...(costBrake ? { cost_brake: true } : {}),
-      how_to_resolve:
-        (costBrake
-          ? "Decide as the human: stop here, or continue with a new budget. Resolving this cost brake " +
-            "resets the running total (cost-ledger.json and state.cost) to $0. The total is cumulative " +
-            "across tasks: it resets only here, never when a new task starts. "
-          : "Decide as the human: raise the code to clear the threshold, lower the threshold in " +
-            ".aid/pipeline/config.json, or accept this result. ") +
-        RESOLVE_CMD +
-        "The Stop hook blocks while this is open.",
-    });
-    console.error(`gate: wrote ${p} — the Stop hook will block until it is resolved.`);
-  }
+  if (d.result === "ESCALATE" && !has("dry-run")) openStepEscalation(root, { step, d, scores, costBrake, enforced });
   process.exit(d.exit);
 }
 
-if (import.meta.url === `file://${process.argv[1]}` || process.argv[1]?.endsWith("gate.mjs")) main();
+/** The ESCALATION.json for a --step or --record ESCALATE. */
+function openStepEscalation(root, { step, d, scores, costBrake = false, enforced = false }) {
+  const p = writeEscalation(root, {
+    status: "open",
+    step,
+    result: d.result,
+    overall: d.overall ?? null,
+    threshold: d.threshold ?? null,
+    iterations_used: d.iterationsUsed,
+    cap: d.cap,
+    why: d.why,
+    scores,
+    opened_at: new Date().toISOString(),
+    ...(costBrake ? { cost_brake: true, braked_result: d.braked_result ?? null } : {}),
+    how_to_resolve:
+      (costBrake
+        ? "Decide as the human: stop here (a note starting with \"abort\" or \"stop\"), or continue with a new budget. " +
+          (d.braked_result && d.braked_result !== "PASS"
+            ? "This review scored below its threshold: \"accept\" would also skip past it; any other note keeps working with the new budget. "
+            : "") +
+          "Resolving this cost brake " +
+          "resets the running total (cost-ledger.json and state.cost) to $0. The total is cumulative " +
+          "across tasks: it resets only here, never when a new task starts. "
+        : "Decide as the human: raise the code to clear the threshold, lower the threshold in " +
+          ".aid/pipeline/config.json, or accept this result. ") +
+      RESOLVE_CMD +
+      (enforced
+        ? DECISION_KEYWORDS + "Until it is resolved " +
+          "the gate refuses every --step and --record, so re-running the review cannot clear it. "
+        : "") +
+      "The Stop hook blocks while this is open.",
+  });
+  console.error(`gate: wrote ${p} — the Stop hook will block until it is resolved.`);
+}
+
+/**
+ * T22: the one status rule, checked before anything is charged or written (enforce_order on).
+ * - an open escalation: nothing is recorded until the user decides (exit 2);
+ * - an aborted run: nothing but a new DEVELOP, which starts a new run (exit 3).
+ * WHY one function: the status was set in several places but guarded in one, so an aborted run could
+ * keep recording steps up to CERTIFICATION. Every non-active status is now refused here.
+ */
+function refuseIfNotActive(root, state, step) {
+  refuseIfEscalated(root);
+  if (state?.pipeline_status === "aborted" && step !== "DEVELOP") {
+    console.error(`gate: the run was aborted by the user — ${step} is refused. Record a new DEVELOP to start a new run. Nothing was recorded.`);
+    process.exit(3);
+  }
+}
+
+/**
+ * The escalation enforce_order paths must respect: a non-object file is corrupt and open, as in the Stop
+ * hook and the resolve path.
+ * @param {string} root project root
+ * @returns {object|null}
+ */
+function guardEscalation(root) {
+  return readEscalation(root, true);
+}
+
+/** T22 C3: with enforce_order, nothing is recorded while an escalation is open (exit 2, no write). */
+function refuseIfEscalated(root) {
+  // Every caller of this function is enforce_order only, so the stricter reading changes no legacy path.
+  const e = guardEscalation(root);
+  if (!e) return;
+  console.error(`gate: ESCALATION OPEN on ${e.step ?? "?"} — nothing is recorded until the user decides. ${RESOLVE_CMD}`);
+  process.exit(2);
+}
+
+/** T22 C1: exit 3 with nothing written when `step` is out of ORDER for this task. */
+function refuseIfOutOfOrder(state, step) {
+  const why = orderViolation(state, step);
+  if (!why) return;
+  console.error(`gate: out of order: ${why}. Nothing was recorded.`);
+  process.exit(3);
+}
+
+/**
+ * T22: a skip is decided BEFORE the first attempt, never as a way out of one. After a FAIL/FIX/ESCALATE
+ * (or a retry) of VISUAL_QA or E2E_TESTS since the last DEVELOP, SKIPPED is refused (exit 3, nothing
+ * written): otherwise a failing suite could be skipped past its cap and the run still certified.
+ * @param {object} state  state.json
+ * @param {string} step
+ * @param {string} result  the --result being recorded
+ */
+function refuseSkipAfterAttempt(state, step, result) {
+  if (result !== "SKIPPED") return;
+  const tried = orderWindow(state).find((h) => h.step === step && ATTEMPT_RESULTS.includes(h.result));
+  if (!tried) return;
+  console.error(`gate: ${step} already ran and got ${tried.result} since the last DEVELOP — it can be fixed or ` +
+    "escalated, not skipped. Nothing was recorded.");
+  process.exit(3);
+}
+
+/** Config and state for --record: either one unreadable is a usage error, never a guess. */
+function loadForRecord(root) {
+  const configPath = join(root, ".aid/pipeline/config.json");
+  const statePath = join(root, ".aid/pipeline/state.json");
+  let config;
+  let state = {};
+  try {
+    config = JSON.parse(readFileSync(configPath, "utf8"));
+  } catch (e) {
+    console.error(`gate: no readable config at ${configPath}: ${e.message}`);
+    process.exit(3);
+  }
+  try {
+    if (existsSync(statePath)) state = JSON.parse(readFileSync(statePath, "utf8"));
+  } catch (e) {
+    console.error(`gate: state.json is not valid JSON: ${e.message}`);
+    process.exit(3);
+  }
+  if (!state || typeof state !== "object" || Array.isArray(state)) {
+    console.error("gate: state.json is not an object");
+    process.exit(3);
+  }
+  return { config, state };
+}
+
+/** The --record arguments, validated: step, result and reason, or exit 3 with nothing read or written. */
+function parseRecordArgs() {
+  const step = argNoFlag("record");
+  // Own keys only: `--record constructor` must get the usage message, not an inherited Object method.
+  const allowed = typeof step === "string" && Object.hasOwn(RECORD_RESULTS, step) ? RECORD_RESULTS[step] : undefined;
+  if (!allowed) {
+    console.error(`gate: --record takes one of ${Object.keys(RECORD_RESULTS).join(", ")} ` +
+      "(scored steps go through --step)");
+    process.exit(3);
+  }
+  const result = argNoFlag("result") ?? (allowed.length === 1 && allowed[0] === "DONE" ? "DONE" : undefined);
+  if (!allowed.includes(result)) {
+    console.error(`gate: --record ${step} takes --result ${allowed.join("|")} (got ${JSON.stringify(result)})`);
+    process.exit(3);
+  }
+  const reason = argNoFlag("reason")?.trim() || null;
+  if (result === "SKIPPED" && !reason) {
+    console.error(`gate: skipping ${step} needs --reason "<why it does not apply to this task>"`);
+    process.exit(3);
+  }
+  if (result === "ESCALATE" && !reason) {
+    console.error(`gate: --record ${step} --result ESCALATE needs --reason "<why the run halted>"`);
+    process.exit(3);
+  }
+  return { step, result, reason };
+}
+
+/** A recorded FAIL of TDD/API_TESTS/E2E_TESTS: decide()'s cap rule, FAIL while rounds remain, then ESCALATE. */
+function failCapDecision(step, config, state) {
+  const counter = FAIL_COUNTER[step];
+  const cap = config?.max_iterations?.[counter];
+  if (!Number.isFinite(cap)) {
+    console.error(`gate: config.max_iterations.${counter} is missing`);
+    process.exit(3);
+  }
+  const used = Number(iterationsFor(state)[counter] ?? 0);
+  return used >= cap
+    ? { result: "ESCALATE", exit: 2, cap, iterationsUsed: used,
+      why: `${step} failed after ${used} of ${cap} fix cycle(s) — iterations exhausted, this is NOT a pass` }
+    : { result: "FAIL", exit: 1, cap, iterationsUsed: used, why: `${step} failed; ${cap - used} fix cycle(s) left` };
+}
+
+/**
+ * A recorded AR_ACCEPTANCE GAP: GAP while acceptance rounds remain, ESCALATE once
+ * config.autoresearch.ar_acceptance.max_acceptance_rounds GAPs are spent (the project config, else
+ * config.default.json's value: the cap is never "missing" for a project that predates the key).
+ */
+function gapCapDecision(step, config, state, reason) {
+  const counter = GAP_COUNTER[step];
+  let cap = config?.autoresearch?.ar_acceptance?.max_acceptance_rounds;
+  if (!Number.isFinite(cap)) {
+    try {
+      cap = JSON.parse(readFileSync(join(dirname(GATE_PATH), "config.default.json"), "utf8"))
+        ?.autoresearch?.ar_acceptance?.max_acceptance_rounds;
+    } catch {
+      cap = undefined;
+    }
+  }
+  if (!Number.isFinite(cap)) {
+    console.error("gate: autoresearch.ar_acceptance.max_acceptance_rounds is missing");
+    process.exit(3);
+  }
+  const used = Number(iterationsFor(state)[counter] ?? 0);
+  const note = reason ? `: ${reason}` : "";
+  return used >= cap
+    ? { result: "ESCALATE", exit: 2, cap, iterationsUsed: used,
+      why: `${step} still has gaps after ${used} of ${cap} acceptance round(s)${note} — rounds exhausted, this is NOT a pass` }
+    : { result: "GAP", exit: 1, cap, iterationsUsed: used, why: `${step} GAP${note}; ${cap - used} acceptance round(s) left` };
+}
+
+/**
+ * `--task <id> [--session <sid>]` on --record DEVELOP, validated; null when no --task was given.
+ * The id becomes a path segment (.aid/pipeline/<id>/brief.md), so it must be a plain name.
+ * @param {string} step
+ * @returns {{task: string, session: string|null}|null}
+ */
+function parseTaskStart(step) {
+  if (!has("task") && !has("session")) return null;
+  const task = argNoFlag("task");
+  if (step !== "DEVELOP" || !task) {
+    console.error("gate: --task <id> [--session <sid>] go only with --record DEVELOP (they start a task)");
+    process.exit(3);
+  }
+  const session = argNoFlag("session") ?? null;
+  for (const [flag, v] of [["--task", task], ["--session", session]]) {
+    if (v != null && !PLAIN_NAME.test(v)) {
+      console.error(`gate: ${flag} must be a plain name (letters, digits, . _ -), got ${JSON.stringify(v)}`);
+      process.exit(3);
+    }
+  }
+  return { task, session };
+}
+
+/**
+ * Starting another task while the current one is running and unfinished: name what the old task never
+ * recorded, so the switch is visible (stdout, which the agent reads; the start still goes ahead, the
+ * user may have rescoped).
+ */
+function warnIfTaskSwitchLeavesGaps(root, state, start, enforced) {
+  if (!enforced || !start || !state.current_task_id || start.task === state.current_task_id) return;
+  if (state.pipeline_status !== "running") return;
+  const missing = incompleteItems(root, state, ORDER.length).filter((m) => ORDER.includes(m));
+  if (missing.length && orderWindow(state).length) {
+    console.log(`gate: WARNING: task ${state.current_task_id} is left unfinished (missing ${missing.join(", ")}); starting ${start.task}.`);
+  }
+}
+
+/** The decision a --record row carries: the cap rules for FAIL and GAP, else the result as given. */
+function decisionFor(step, result, config, state, reason) {
+  if (result === "FAIL" && FAIL_COUNTER[step]) return failCapDecision(step, config, state);
+  if (result === "GAP" && GAP_COUNTER[step]) return gapCapDecision(step, config, state, reason);
+  const exit = result === "ESCALATE" ? 2 : 0;
+  return { result, exit, why: `${step} ${result}${reason ? `: ${reason}` : ""}` };
+}
+
+/** `--record <STEP> [--result R] [--reason TEXT]`: the unscored steps, written only by the gate. */
+function recordStep(root) {
+  const { step, result, reason } = parseRecordArgs();
+  const start = parseTaskStart(step);
+  const { config, state } = loadForRecord(root);
+  const enforced = enforcedOf(config);
+  warnIfTaskSwitchLeavesGaps(root, state, start, enforced);
+  if (step === "DEVELOP" && !state.current_task_id && !start) {
+    console.error("gate: --record DEVELOP needs a task: pass --task <id> (or current_task_id in state.json); " +
+      "every order check and the brief path depend on it");
+    process.exit(3);
+  }
+  if (enforced) {
+    refuseIfNotActive(root, state, step);
+    refuseIfOutOfOrder(state, step);
+    refuseSkipAfterAttempt(state, step, result);
+  }
+  if (step === "CERTIFICATION") {
+    const missing = incompleteItems(root, state, ORDER.length - 1);
+    if (missing.length) {
+      console.error(`gate: CERTIFICATION refused, the run is incomplete: missing ${missing.join(", ")}`);
+      process.exit(3);
+    }
+  }
+  const d = decisionFor(step, result, config, state, reason);
+  if (!has("dry-run")) {
+    if (!recordDecision(root, { step, decision: d, scores: {}, enforced, reason, start })) {
+      console.error("gate: could not write state.json — nothing was recorded");
+      process.exit(3);
+    }
+    if (d.result === "ESCALATE") openStepEscalation(root, { step, d, scores: {}, enforced });
+  }
+  console.log(`gate: ${step} → ${d.result} (${d.why})`);
+  process.exit(d.exit);
+}
+
+/**
+ * `--check-complete [--before STEP] [--if-enforced]`, read-only (T22 C6/C7).
+ * Exit 0 = every step since the last DEVELOP (up to STEP) and the brief are in place; 1 = something is
+ * missing; 3 = bad argument or unreadable file; 4 = no DEVELOP recorded for this task yet. --if-enforced
+ * exits 0 when the project config does not set enforce_order (legacy projects).
+ */
+function checkComplete(root) {
+  let upTo = ORDER.length;
+  if (has("before")) {
+    const i = ORDER.indexOf(argNoFlag("before"));
+    if (i < 1) {
+      console.error(`gate: --before takes a step of ${ORDER.slice(1).join(", ")} (got ${JSON.stringify(argNoFlag("before"))})`);
+      process.exit(3);
+    }
+    upTo = i;
+  }
+  if (has("if-enforced")) {
+    const cp = join(root, ".aid/pipeline/config.json");
+    let config = {};
+    try {
+      if (existsSync(cp)) config = JSON.parse(readFileSync(cp, "utf8"));
+    } catch (err) {
+      console.error(`gate: unparsable config at ${cp}: ${err.message}`);
+      process.exit(3);
+    }
+    if (!enforcedOf(config)) {
+      console.log("gate: enforce_order is off for this project — step order not checked");
+      process.exit(0);
+    }
+  }
+  let state = {};
+  try {
+    const sp = join(root, ".aid/pipeline/state.json");
+    if (existsSync(sp)) state = JSON.parse(readFileSync(sp, "utf8"));
+  } catch (err) {
+    console.error(`gate: state.json is not valid JSON: ${err.message}`);
+    process.exit(3);
+  }
+  // Valid JSON that is not an object (null, [], "x") is corrupt too: read as "no DEVELOP" it exited 4 and
+  // the Stop hook let the turn end. Fail closed like the parse error above (loadForRecord does the same).
+  if (!state || typeof state !== "object" || Array.isArray(state)) {
+    console.error("gate: state.json is not an object");
+    process.exit(3);
+  }
+  const missing = incompleteItems(root, state, upTo);
+  if (missing[0] === "DEVELOP") {
+    console.log(`gate: no DEVELOP recorded for task ${taskOf(state)} yet — nothing to validate`);
+    process.exit(4);
+  }
+  if (!missing.length) {
+    console.log(`gate: complete — every step of task ${taskOf(state)} is recorded`);
+    process.exit(0);
+  }
+  console.error(`gate: incomplete for task ${taskOf(state)}: missing ${missing.join(", ")}`);
+  process.exit(1);
+}
+
+/**
+ * What the user's note decides, pure (T22). "abort ..." or "stop ..." -> RESOLVED_ABORT; "accept ..." or a cost brake
+ * on a passing review -> RESOLVED_ACCEPT; anything else -> RESOLVED_RETRY (a cost brake keeps its counter).
+ * Abort is tested first: an explicit stop wins over the cost brake's implicit accept.
+ */
+export function classifyResolve(how, e) {
+  const costBrake = e?.cost_brake === true;
+  if (/^\s*(abort(ed)?|stop(ped)?)(?=$|[\s:,.!])/i.test(how)) return { result: "RESOLVED_ABORT", why: `the user aborted: ${how}` };
+  if (/^\s*accept(ed)?(?=$|[\s:,.!])/i.test(how) || (costBrake && e.braked_result === "PASS")) {
+    return { result: "RESOLVED_ACCEPT", why: `the user accepted: ${how}` };
+  }
+  return { result: "RESOLVED_RETRY", keep_counter: costBrake, why: `the user chose to keep working: ${how}` };
+}
+
+/** True when the last gate row for `step` already records this exact decision (a repeated resolve). */
+function alreadyRecorded(root, step, decision) {
+  try {
+    const s = JSON.parse(readFileSync(join(root, ".aid/pipeline/state.json"), "utf8"));
+    const rows = (s?.step_history ?? []).filter((h) => h?.recorded_by === "gate.mjs" && h.step === step);
+    const last = rows.at(-1);
+    return !!last && last.result === decision.result && last.note === `gate.mjs: ${decision.why}`;
+  } catch {
+    // WHY: an unreadable state.json means "not recorded yet"; recordDecision then fails loudly on the same
+    // file and the escalation stays open, so nothing is lost by not logging here.
+    return false;
+  }
+}
+
+/** After closing a corrupt escalation: an "escalated" status with nothing open goes back to running. */
+function unstickEscalated(root) {
+  const sp = join(root, ".aid/pipeline/state.json");
+  try {
+    const s = JSON.parse(readFileSync(sp, "utf8"));
+    if (s?.pipeline_status !== "escalated") return;
+    s.pipeline_status = "running";
+    s.last_updated = new Date().toISOString();
+    writeFileSync(sp, `${JSON.stringify(s, null, 2)}\n`);
+  } catch (err) {
+    console.error(`gate: could not reset the escalated status in state.json (${err.message})`);
+  }
+}
+
+/**
+ * The USER's decision on an open escalation (`--resolve "<note>"`, run as a `!` line; an agent never runs it).
+ * Note starting with "abort" -> RESOLVED_ABORT (status aborted); "accept" (or a cost brake on a passing
+ * review) -> RESOLVED_ACCEPT (the chain continues past the step); anything else -> RESOLVED_RETRY (fresh
+ * rounds; a cost brake keeps its counter). Rows are written only with enforce_order on, BEFORE the file
+ * is marked resolved, so a failed write never reports a decision that was not recorded.
+ */
+function resolveEscalation(root, how) {
+  if (!how) {
+    console.error("gate: --resolve needs a reason (what changed, or why it is accepted)");
+    process.exit(3);
+  }
+  const p = escalationPath(root);
+  if (!existsSync(p)) {
+    console.error("gate: nothing to resolve");
+    process.exit(3);
+  }
+  let e;
+  try {
+    e = JSON.parse(readFileSync(p, "utf8"));
+    // Valid JSON that is not an object (null, [], "x") is corrupt too: the Stop hook blocks on it and
+    // names this command as the way out, so it must close here rather than crash or say "nothing open".
+    if (!e || typeof e !== "object" || Array.isArray(e)) throw new Error("not a JSON object");
+  } catch (err) {
+    // A corrupt file counts as OPEN (fail closed) in the Stop hook and, with enforce_order, in the order
+    // guard (openEscalation reads a non-object as closed: pre-T22), so this is the user's only way out:
+    // close it, record no step row (there is no step to attach the decision to).
+    writeEscalation(root, { status: "resolved", corrupt: true, resolved_how: how, resolved_at: new Date().toISOString() });
+    unstickEscalated(root);
+    console.log(`gate: escalation file was unreadable (${err.message}); closed it, no step row recorded`);
+    process.exit(0);
+  }
+  if (e.status !== "open") {
+    console.error(`gate: nothing open to resolve (the escalation is already ${JSON.stringify(e.status)})`);
+    process.exit(3);
+  }
+  let cfg = null;
+  try {
+    cfg = JSON.parse(readFileSync(join(root, ".aid/pipeline/config.json"), "utf8"));
+  } catch (err) {
+    // Resolving without the config would close the escalation but record no row, leaving state.json
+    // "escalated" and the Stop hook's order check off for this run. Fix the config, then decide.
+    console.error(`gate: config unreadable (${err.message}): fix .aid/pipeline/config.json, then resolve again. Still open.`);
+    process.exit(3);
+  }
+  if (enforcedOf(cfg) && typeof e.step === "string" && e.step !== "?") {
+    const decision = classifyResolve(how, e);
+    // A repeat after a failed file close must not add a second row for the same decision.
+    if (!alreadyRecorded(root, e.step, decision) && !recordDecision(root, { step: e.step, decision, scores: {}, enforced: true })) {
+      console.error("gate: could not write state.json — the escalation is still open, nothing was recorded");
+      process.exit(3);
+    }
+  }
+  if (e.cost_brake === true) resetCost(root);
+  writeEscalation(root, { ...e, status: "resolved", resolved_how: how, resolved_at: new Date().toISOString() });
+  console.log("gate: escalation resolved");
+  process.exit(0);
+}
+
+if (import.meta.url === `file://${process.argv[1]}` || process.argv[1]?.endsWith("gate.mjs")) {
+  // An uncaught throw would exit 1, which callers read as FIX / "steps missing". A crash is exit 3.
+  try {
+    main();
+  } catch (err) {
+    // The message only: this text can reach the agent through the Stop hook; the stack stays local.
+    console.error(`gate: internal error: ${err?.message ?? err}`);
+    if (process.env.AID_GATE_DEBUG) console.error(err?.stack);
+    process.exit(3);
+  }
+}

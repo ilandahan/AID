@@ -70,6 +70,7 @@ in Claude Code; the agent cannot take them for you.
 | Nov 2026 | 3.0.8 | Security hardening: gates block by default, control files protected in every phase |
 | Nov 2026 | 3.1 | **The agentic layer**: solution-shape ladder, §7A Agentic Design, parallel drafter agents, eval-first development |
 | Nov 2026 | 3.1.1 | The $ brake enforced in code, a threat model per control, redaction and reliability fixes |
+| Nov 2026 | 3.1.2 | The pipeline step order enforced in code: the gate refuses skipped or reordered steps, the Stop hook refuses an unfinished task |
 
 ## Proof, not adjectives
 
@@ -112,6 +113,22 @@ in Claude Code; the agent cannot take them for you.
 ---
 
 ## What's New
+
+### 3.1.2 — the pipeline order, enforced in code
+
+- `gate.mjs` now owns the step order (DEVELOP → CODE_REVIEW → AR_DESIGN → TDD → AR_FUNCTION →
+  VISUAL_QA → TEST_REVIEW → PHASE_GATE → AR_ACCEPTANCE → API_TESTS → E2E_TESTS → CERTIFICATION).
+  A step whose predecessor has not passed since the last DEVELOP is refused, and nothing is written.
+  Only VISUAL_QA and E2E_TESTS can be skipped, and only with a reason. On by default
+  (`enforce_order: true` in `config.default.json`); a project config without the key keeps the old behaviour.
+- Every step is recorded by the gate (`--step` for the scored reviews, `--record` for the rest).
+  Rows written by hand no longer count, and only `--record CERTIFICATION` can mark a run completed.
+- Nothing is recorded while an escalation is open. Your resolve note decides what happens next:
+  "accept …" continues past the step, "abort …" or "stop …" ends the run, anything else gives the step a fresh
+  set of rounds (a cost brake keeps its round count; only the $ total resets).
+- The Stop hook refuses to end a turn while a running task is missing a step before API_TESTS,
+  and names the missing steps.
+- The prompts and docs now give one step list everywhere, and a test fails if they drift from the gate.
 
 ### 3.1.1 — the $ brake, enforced in code
 

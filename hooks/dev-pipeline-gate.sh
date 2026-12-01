@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 # ─────────────────────────────────────────────────
 # dev-pipeline-gate.sh  (ships with AID; registered by the plugin, so it runs in every git repo)
+# @file hooks/dev-pipeline-gate.sh
+# @description Stop hook: blocks a turn end on an open escalation, a running pipeline task with
+#              missing steps, failed language checks, or unvalidated changes.
+# @related skills/pipeline-orchestrator/gate.mjs (--check-complete, ESCALATION.json)
 #
 # WHY: promoted to ~/.claude/hooks from the kuri trial. A Stop hook that makes the
 # "don't finish a turn with broken/unvalidated code" loop deterministic instead of
@@ -10,6 +14,11 @@
 #   0. Bypass if SKIP_PIPELINE_GATE=1, or if this stop was itself triggered by a
 #      hook (stop_hook_active) — the loop guard makes every block a ONE-TIME
 #      interruption per turn, never an infinite loop.
+#   0b. An open .aid/pipeline/ESCALATION.json → BLOCK until the user decides.
+#   0c. (T22 C7) enforce_order on and a running pipeline task with a step before API_TESTS
+#       missing since the last DEVELOP → BLOCK naming the steps (gate.mjs --check-complete).
+#       Stale-run exemptions (here and in the /pipeline freshness loop below) follow _run_stale_why: the pre-T22 session-id rule when
+#       enforce_order is off, the own-edits rule otherwise (flag read by _enforce_mode as gate.mjs reads it).
 #   1. No changed .ts (vs HEAD + untracked) → allow.
 #   2. tsc --noEmit on the changed code (per-function in a monorepo, else a single
 #      root pass if a root tsconfig exists). Failures → BLOCK with the errors.
@@ -75,14 +84,22 @@ json_enc() { python -c 'import json,sys;print(json.dumps(sys.stdin.buffer.read()
   || { printf '"'; sed 's/\\/\\\\/g; s/"/\\"/g' | tr '\n' ' '; printf '"'; }; }
 
 # Top-level string field $1 of the JSON on stdin (node, else python); prints nothing on any problem.
+# A number prints as node's String() does for integers and whole-number floats (1.0 -> "1"); exponent forms
+# (1e-7, 1e21) and integers past 2^53 print differently in the two branches, so such ids may not compare alike.
+# The fallback stays a bare `python` (not _py): this reader is pre-T22, and switching it would change what a
+# legacy project on a node-less python3-only host gets (brief: behaviour unchanged without enforce_order).
 _json_str() {
   if command -v node >/dev/null 2>&1; then
-    node -e 'let b=[];process.stdin.on("data",c=>b.push(c));process.stdin.on("end",()=>{try{const d=JSON.parse(Buffer.concat(b).toString("utf8"));const v=d&&d[process.argv[1]];if(typeof v==="string")process.stdout.write(v)}catch{}})' "$1" 2>/dev/null
+    node -e 'let b=[];process.stdin.on("data",c=>b.push(c));process.stdin.on("end",()=>{try{const d=JSON.parse(Buffer.concat(b).toString("utf8"));const v=d&&d[process.argv[1]];if(typeof v==="string")process.stdout.write(v);else if(typeof v==="number"&&Number.isFinite(v))process.stdout.write(String(v))}catch{}})' "$1" 2>/dev/null
   elif command -v python >/dev/null 2>&1; then
     python -c 'import json,sys
 try:
     v = json.loads(sys.stdin.buffer.read().decode("utf-8-sig")).get(sys.argv[1])
-    sys.stdout.write(v if isinstance(v, str) else "")
+    import math
+    num = isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+    if num and isinstance(v, float) and v.is_integer():
+        v = int(v)   # node prints 1.0 as "1"
+    sys.stdout.write(v if isinstance(v, str) else (str(v) if num else ""))
 except Exception:
     pass' "$1" 2>/dev/null
   fi
@@ -109,6 +126,75 @@ except Exception:
   case "$out" in [0-5]) printf '%s' "$out" ;; esac
 }
 
+# enforce_order as gate.mjs reads it (enforcedOf / --if-enforced: existsSync, then JSON.parse of the project
+# config.json, no BOM strip, top-level key): "on", "off" (no config.json at all, key absent, or exactly false)
+# or "err" (unparsable, non-boolean, a directory or unreadable file). Only "off" is
+# legacy; "err" is treated as enforced so a bad config fails closed (waiver W1-5) and gate.mjs reports it.
+# With neither node nor python the flag is read by a text match (on only for a literal "enforce_order":true;
+# a text match cannot tell nesting, so a nested "enforce_order":true also reads on there: Known limit 15).
+# node first (gate.mjs's own parser); without node, python with the same rejections (invalid utf-8 bytes are
+# replaced as node does, a BOM is refused, NaN/Infinity raise) so a legacy project on a node-less host keeps
+# the pre-T22 rule.
+# Computed once per Stop into $enforce_mode (below, before section 0c).
+# python if it runs, else python3 (Windows `python` can be the Store stub). Defined before its first user.
+_py() { if python -c '' >/dev/null 2>&1; then python "$@"; else python3 "$@"; fi; }
+_enforce_mode() {
+  local cfg="$ROOT/.aid/pipeline/config.json" m=""
+  if [ ! -e "$cfg" ]; then m=off
+  elif command -v node >/dev/null 2>&1; then
+    m=$(node -e 'let b=[];process.stdin.on("data",c=>b.push(c));process.stdin.on("end",()=>{let m="err";try{const v=JSON.parse(Buffer.concat(b).toString("utf8"))?.enforce_order;m=v===true?"on":(v===undefined||v===false)?"off":"err"}catch{}process.stdout.write(m)})' < "$cfg" 2>/dev/null)
+  elif ! _py -c '' >/dev/null 2>&1; then
+    # Neither node nor a working python: a text match, as _esc_status does, so a legacy project stays silent
+    # as before T22. The order check cannot run on this host anyway (gate.mjs needs node); a bad config reads "off".
+    if tr -d ' \t\r\n' < "$cfg" 2>/dev/null | grep -q '"enforce_order":true'; then m=on; else m=off; fi
+  else
+    m=$(_py -c 'import json,sys
+def bad(c): raise ValueError(c)
+try:
+    d = json.loads(sys.stdin.buffer.read().decode("utf-8", "replace"), parse_constant=bad)   # node replaces bad bytes too; a BOM still raises
+    v = d.get("enforce_order", bad) if isinstance(d, dict) else bad   # bad = key absent (null is not)
+    sys.stdout.write("on" if v is True else ("off" if v is bad or v is False else "err"))
+except Exception:
+    sys.stdout.write("err")' < "$cfg" 2>/dev/null)
+  fi
+  case "$m" in on|off) printf '%s' "$m" ;; *) printf err ;; esac
+}
+
+# Why a "running" run is STALE, or nothing (G5-02). A stale run never blocks a later Stop; the human is
+# told instead. $1 = state.json path, $2 = its mtime (epoch seconds, 0 = unknown).
+#
+# Without enforce_order (legacy, _enforce_mode "off") the pre-T22 rule, unchanged: a run bound to another
+# session is stale; so is a run untouched for more than STALE_SECONDS; a run with no session id is checked.
+# That rule is kept by the legacy early return in _load_own_edits (see the comment in the body), not
+# by a separate branch here.
+#
+# With enforce_order (or a config gate.mjs cannot read), SKILL.md Known limits 14-15:
+#   - another session's run is stale only while THIS session wrote no source outside .aid/ ($own_edits,
+#     from _load_own_edits): a session that writes source is doing the task's work (a resume after /clear);
+#   - a run with no session id is stale only while this session's writes are KNOWN to be none (readable
+#     transcript) and state.json parses with a pipeline_status (a corrupt file also reads as "no id", and
+#     must stay checked: gate.mjs fails closed on it);
+#   - a Stop payload with no session id gets neither exemption; the 6 h rule applies throughout.
+STALE_SECONDS=21600
+_run_stale_why() {
+  local pay run other="" unbound_ro=""
+  pay=$(printf '%s' "$input" | _json_str session_id)
+  run=$(_json_str session_id < "$1")
+  # One rule for both modes. Legacy gets the pre-T22 answer because _load_own_edits never runs there
+  # (it returns early when enforce_mode is off): $own_edits stays empty and $own_edits_unknown
+  # stays 1, so another session's run is stale and a run with no session id is checked.
+  if [ -n "$pay" ] && [ "$pay" != "$run" ] && [ -z "${own_edits:-}" ]; then
+    if [ -n "$run" ]; then other=1
+    elif [ -z "${own_edits_unknown:-}" ] && [ -n "$(_json_str pipeline_status < "$1")" ]; then unbound_ro=1
+    fi
+  fi
+  if [ -n "$other" ]; then printf 'it was started by another session'
+  elif [ -n "$unbound_ro" ]; then printf 'it is not bound to a session and this session wrote no source'
+  elif [ "${2:-0}" -gt 0 ] && [ $(( $(date +%s) - $2 )) -gt "$STALE_SECONDS" ]; then
+    printf 'it was last updated more than %s hours ago' "$((STALE_SECONDS / 3600))"
+  fi
+}
+
 # Block the stop with $1 as the reason. The bypass hint goes to STDERR only (A-28): the reason is
 # read by the agent, and a block that teaches the agent how to switch the gate off is not a gate.
 # Claude Code shows a hook's stderr to the human (verbose/transcript view), not to the model.
@@ -131,6 +217,7 @@ TIMEOUT_BIN=$(command -v timeout 2>/dev/null || command -v gtimeout 2>/dev/null)
 # macOS, which has no timeout binary). It cannot unbound a check, only pick the fallback.
 [ -n "${DEV_GATE_NO_TIMEOUT_BIN:-}" ] && TIMEOUT_BIN=""
 not_verified=""   # checks the budget cut off, e.g. " mypy js"
+c7_note=""; c7_missing=""   # section 0c notices; c7_missing = the run's steps are missing (not just stale)
 # Run "$@" bounded by the remaining budget. Returns 124 (as timeout does) when cut off or when
 # no budget is left. Without a timeout binary a watchdog kills the check's process group
 # (set -m gives each background job its own group, so a check's children die with it).
@@ -201,7 +288,7 @@ if [ -f "$ESC" ]; then
     esc_why=$(grep -o '"why"[[:space:]]*:[[:space:]]*"[^"]*"' "$ESC" 2>/dev/null | head -1 | sed 's/.*"why"[[:space:]]*:[[:space:]]*"//; s/"$//')
     esc_step=$(grep -o '"step"[[:space:]]*:[[:space:]]*"[^"]*"' "$ESC" 2>/dev/null | head -1 | sed 's/.*"step"[[:space:]]*:[[:space:]]*"//; s/"$//')
     reason="Stop blocked: the pipeline gate ESCALATED and it is UNRESOLVED (step: ${esc_step:-?}). ${esc_why:-below threshold with iterations exhausted}
-This is a decision only the user can make. Present it to them and let them choose: (a) keep working to clear the threshold, (b) lower it in .aid/pipeline/config.json, or (c) accept this result. $RESOLVE_TELL"
+This is a decision only the user can make. Present it to them and let them choose: (a) keep working to clear the threshold, (b) lower it in .aid/pipeline/config.json, or (c) accept this result. With enforce_order on, the note decides: one starting with \"accept\" continues past the step, one starting with \"abort\" or \"stop\" ends the run, any other note keeps working with fresh rounds. $RESOLVE_TELL"
     block "$reason"
   fi
 fi
@@ -212,16 +299,24 @@ fi
 # Only Write/Edit/NotebookEdit count — a Read is not a change. Paths are kept only if they still exist
 # and sit inside ROOT, so a file created and later deleted, or edited in some other project during the
 # same session, cannot reach the compilers. Fails open (prints nothing) on any parse problem: this runs
-# on every Stop in every project, so a bad transcript must cost a check, never the turn.
+# on every Stop in every project, so a bad transcript must cost a check, never the turn; the one
+# exception is a run with no session id, which unknown writes keep checked (see _run_stale_why). It then
+# exits 2 (unreadable payload or transcript) so _load_own_edits can tell "wrote nothing" from "unknown".
+# `python` if it RUNS, else `python3` (stock macOS and many Linux hosts have only python3; on Windows
+# `python` can be the Store alias stub, found on PATH but exiting 9009). With neither, the call fails
+# and this session's writes are unknown.
+# $1 = the interpreter to call, default _py. _all_changed passes bare `python` for a legacy project (no
+# enforce_order): before T22 this reader ran bare `python`, so on a python3-only host a legacy project
+# git cannot describe had no changed-file list and its Stop passed; that must stay so (brief line 7).
 _edited_this_session() {
-  printf '%s' "$input" | python -c '
+  printf '%s' "$input" | "${1:-_py}" -c '
 import json, os, sys
 try:
     d = json.loads(sys.stdin.buffer.read().decode("utf-8-sig"))   # T17 I-18
 except Exception:
-    raise SystemExit(0)
+    raise SystemExit(2)
 if not isinstance(d, dict):
-    raise SystemExit(0)
+    raise SystemExit(2)
 tp = d.get("transcript_path") or ""
 if not tp or not os.path.isfile(tp):
     # Second source for the same file. Claude Code names the transcript after the session id under
@@ -237,13 +332,13 @@ if not tp or not os.path.isfile(tp):
         if hits:
             tp = hits[0]
     if not tp or not os.path.isfile(tp):
-        raise SystemExit(0)
+        raise SystemExit(2)
 root = os.path.abspath(os.getcwd())
 out, seen = [], set()
 try:
     with open(tp, encoding="utf-8", errors="replace") as fh:
         for line in fh:
-            if "file_path" not in line:
+            if "file_path" not in line and "notebook_path" not in line:
                 continue
             try:
                 entry = json.loads(line)
@@ -257,26 +352,132 @@ try:
                     continue
                 if block.get("name") not in ("Write", "Edit", "NotebookEdit"):
                     continue
-                p = (block.get("input") or {}).get("file_path") or ""
+                inp = block.get("input") or {}
+                p = inp.get("file_path") or inp.get("notebook_path") or ""   # NotebookEdit: notebook_path
                 if not p or p in seen:
                     continue
                 seen.add(p)
                 try:
                     ap = os.path.abspath(p)
-                    if os.path.isfile(ap) and os.path.commonpath([ap, root]) == root:
+                    # normcase: on Windows commonpath keeps the case of the FIRST path, so c: vs C: dropped every file
+                    nc = os.path.normcase
+                    if os.path.isfile(ap) and nc(os.path.commonpath([ap, root])) == nc(root):
                         out.append(os.path.relpath(ap, root).replace(chr(92), "/"))
                 except Exception:
                     continue
 except Exception:
-    raise SystemExit(0)
+    raise SystemExit(2)
 sys.stdout.buffer.write(("\n".join(out) + "\n").encode("utf-8") if out else b"")
 ' 2>/dev/null
 }
+
+# This session's own source writes (outside .aid/), parsed from the transcript at most once per Stop.
+# Called as a plain statement (never inside $(...)) so $own_edits stays set for every later check.
+# CONTRACT: the only writers of $own_edits / $own_edits_unknown are this function and the fail-closed
+# initialiser line right below it (own_edits=""; own_edits_unknown=1). The legacy early return here is what
+# keeps _run_stale_why on the pre-T22 rule; any other writer must also leave them untouched in legacy mode.
+_load_own_edits() {
+  [ -n "${own_edits_loaded:-}" ] && return 0
+  # Legacy (no enforce_order): never load. $own_edits stays empty and $own_edits_unknown=1, which is what
+  # keeps _run_stale_why on the pre-T22 session rule (and skips the transcript scan).
+  [ "${enforce_mode:-err}" = off ] && return 0
+  local raw rc
+  raw=$(_edited_this_session); rc=$?
+  # Non-zero = the transcript (or Python) was not readable: this session's writes are UNKNOWN, not none.
+  own_edits_unknown=""; [ "$rc" -ne 0 ] && own_edits_unknown=1
+  own_edits=$(printf '%s\n' "$raw" | grep -vE '^\.aid(/|$)' | grep -v '^$')
+  own_edits_loaded=1
+}
+# Until _load_own_edits has run, this session's writes are unknown (fail closed: a run with no session
+# id stays checked even if a later edit calls _run_stale_why before the loader).
+own_edits=""; own_edits_unknown=1; own_edits_loaded=""
+
+# ── 0c) T22 C7: a running pipeline task must not end a turn with steps missing. ──
+# The freshness check further down reads only mtimes, so ANY write to state.json (recording DEVELOP
+# right after the code) counted as "validated" and the agent could stop after DEVELOP. gate.mjs owns
+# the step order; this asks it, read-only, which steps before API_TESTS are missing since the last
+# DEVELOP (API_TESTS..CERTIFICATION may run in a later turn). Checked before the "no changed source"
+# exit: committed code is still unreviewed code. Only for projects with enforce_order (--if-enforced).
+# Not blocked:
+#   - no DEVELOP yet (exit 4), unless THIS session wrote source;
+#   - paused/escalated/aborted runs, and a "completed" stamped by gate.mjs;
+#   - a run of another session, while THIS session wrote no source outside .aid/;
+#   - a run with no session id, while THIS session wrote no source AND its writes are known (readable
+#     transcript) AND state.json parses with a pipeline_status (a corrupt file is checked and fails closed);
+#   - a run untouched for 6 h; and Phase 5 (notify only, D4).
+PSTATE="$ROOT/.aid/pipeline/state.json"
+enforce_mode=$(_enforce_mode)   # once per Stop: on | off | err
+# Loaded once, for both stale checks below (this one and the freshness check), only when a run exists.
+# The loader itself does nothing in legacy mode; that early return IS the legacy session rule in _run_stale_why.
+[ -f "$PSTATE" ] && _load_own_edits
+# Legacy (enforce_mode off) skips this whole section: its order was never checked, gate.mjs --if-enforced
+# would only exit 0, and reading the status would spend node start-ups from the shared GATE_BUDGET for
+# nothing. "err" still goes to gate.mjs and fails closed (W1-5).
+if [ -f "$PSTATE" ] && [ "$enforce_mode" != "off" ] && [ -f "$GATE_MJS" ] && command -v node >/dev/null 2>&1; then
+  p_status=$(_json_str pipeline_status < "$PSTATE")
+  p_by=$(_json_str completed_by < "$PSTATE")
+  # A hand-written "completed" (no completed_by: "gate.mjs") is still a running run. So is "escalated"
+  # here: an OPEN escalation already blocked above (0b), so this status has nothing open behind it
+  # (pre-T22 prompts told agents to write it themselves).
+  # An unreadable state.json (empty status) is checked too: gate.mjs then fails closed (exit 3), where
+  # skipping it here would let a corrupt file switch the order check off without a word.
+  if [ -z "$p_status" ] || [ "$p_status" = "running" ] || [ "$p_status" = "escalated" ] || \
+     { [ "$p_status" = "completed" ] && [ "$p_by" != "gate.mjs" ]; }; then
+    p_m=$(stat -c %Y "$PSTATE" 2>/dev/null || echo 0)
+    p_stale=$(_run_stale_why "$PSTATE" "$p_m")
+    # A stale run is not checked, but never silently: the human hears why.
+    [ -n "$p_stale" ] && c7_note="dev-pipeline-gate: a pipeline task is left 'running' but is STALE ($p_stale), so its step order was not checked. Run /pipeline-status to inspect it."
+    if [ -z "$p_stale" ]; then
+      p_out=$(run_bounded node "$GATE_MJS" --check-complete --before API_TESTS --if-enforced --root "$ROOT" 2>&1)
+      p_rc=$?
+      # Fail-open on the time budget (rc 124) or an unexpected exit: the stop is allowed, like the other
+      # bounded checks in this hook, but reported as NOT VERIFIED, never as a pass (Known limit 4).
+      case "$p_rc" in 0|1|3|4) ;; *) not_verified="$not_verified pipeline-order" ;; esac
+      if [ "$p_rc" = "1" ] || [ "$p_rc" = "3" ]; then
+        if [ "$p_rc" = "1" ]; then
+          p_reason="Stop blocked: the pipeline task is not finished. $p_out
+Run the missing steps in order and record each one through gate.mjs (--step for the scored reviews, --record for the others). A row written into state.json by hand does not count."
+        else
+          p_reason="Stop blocked: gate.mjs could not check the pipeline step order (fail closed): $p_out
+Show this to the user; the config or state file needs fixing."
+        fi
+        # Phase 5 is notify-only (D4): the missing steps become a notice, never a block.
+        [ "$(_aid_phase)" = "5" ] || block "$p_reason"
+        c7_note="dev-pipeline-gate: Phase 5, not blocking. $p_reason"; c7_missing=1
+      elif [ "$p_rc" = "4" ]; then
+        # Plan C7: a running task with NO DEVELOP recorded, while THIS session wrote source, means the
+        # pipeline never started for that code. Only this session's own writes count (never git's view),
+        # so a read-only plan or someone else's changes are never blocked.
+        # The session id goes into the suggested command: without it the run is left with no session.
+        p_sid=$(printf '%s' "$input" | _json_str session_id)
+        case "$p_sid" in .*|*[!A-Za-z0-9._-]*) p_sid="" ;; esac   # gate.mjs PLAIN_NAME: characters...
+        [ "${#p_sid}" -le 128 ] || p_sid=""                         # ...and its 128-character cap
+        p_src=$(printf '%s\n' "$own_edits" | grep -v '^$' | head -5 | tr '\n' ' ')
+        if [ -n "$p_src" ]; then
+          p_reason="Stop blocked: a pipeline task is running and this session changed source ($p_src), but no DEVELOP is recorded, so no pipeline step ran on it. Record the work with: node \"$GATE_MJS\" --record DEVELOP --task <task_id>${p_sid:+ --session $p_sid}, then run CODE_REVIEW and the remaining steps in order."
+          [ "$(_aid_phase)" = "5" ] || block "$p_reason"
+          c7_note="dev-pipeline-gate: Phase 5, not blocking. $p_reason"; c7_missing=1
+        fi
+      fi
+    fi
+  fi
+elif [ -f "$PSTATE" ] && [ "$enforce_mode" != "off" ]; then
+  # No node or no gate.mjs: the order cannot be checked. Said out loud, like every other skipped check
+  # (legacy projects excluded: their order was never checked).
+  case "$(_json_str pipeline_status < "$PSTATE")" in
+    ""|running|escalated) not_verified="$not_verified pipeline-order" ;;
+    # A hand-written "completed" is still a running run (same rule as the check above).
+    completed) [ "$(_json_str completed_by < "$PSTATE")" = "gate.mjs" ] || not_verified="$not_verified pipeline-order" ;;
+  esac
+fi
+
 
 # All changed source files (tracked-modified + untracked), excluding build/vendor artifacts.
 _all_changed() {
   if [ "$HAVE_GIT" = "1" ]; then
     { git diff --name-only 2>/dev/null; git ls-files --others --exclude-standard 2>/dev/null; }
+  elif [ "${enforce_mode:-err}" = off ]; then
+    _edited_this_session python   # legacy: the pre-T22 interpreter, see _edited_this_session
   else
     _edited_this_session
   fi \
@@ -302,7 +503,14 @@ changed_ui=$(_all_changed | grep -E '\.(tsx|jsx|vue|svelte|css|scss)$|(^|/)publi
 changed_all=$(printf '%s\n%s\n%s\n%s\n%s\n%s\n%s\n' \
   "$changed_ts" "$changed_js" "$changed_py" "$changed_go" "$changed_rs" "$changed_java" "$changed_ui" \
   | grep -v '^$' | sort -u)
-[ -z "$changed_all" ] && exit 0
+# No changed source: nothing else to check. A Phase 5 missing-steps notice (C7) is still shown.
+if [ -z "$changed_all" ]; then
+  # A cut-off order check (rc 124 or a crash) is reported here too: committed code is still unreviewed code.
+  [ -n "$not_verified" ] && c7_note="${c7_note:+$c7_note
+}dev-pipeline-gate: NOT VERIFIED (time budget or crash):$not_verified"
+  [ -n "${c7_note:-}" ] && printf '{"systemMessage":%s}\n' "$(printf '%s' "$c7_note" | json_enc)"
+  exit 0
+fi
 
 # ── 1) TypeScript — tsc --noEmit ──
 # WHY a bounded filesystem check, never npx and never an unbounded node_modules walk-up:
@@ -528,8 +736,16 @@ files=$(printf '%s\n' "$changed_all" | head -10 | sed 's/^/  - /')
 if [ -d ".aid/pipeline" ]; then
   # starthook-6: detect mid-run tampering of the frozen brief.md.
   # First sight → record SHA-256 sidecar; later turns → warn loudly if it drifts.
-  brief_warn=""
-  brief=$(ls .aid/pipeline/*/brief.md 2>/dev/null | head -1)
+  brief_warn="${c7_note:+$c7_note
+}"
+  # The CURRENT task's brief (T22 C7): with several task folders, `ls | head -1` hashed whichever
+  # sorted first, so the live brief was never watched. The glob stays as the fallback (no task id).
+  p_task=$(_json_str current_task_id 2>/dev/null < ".aid/pipeline/state.json")   # 2> first: a missing file stays silent
+  case "$p_task" in .*|*[!A-Za-z0-9._-]*) p_task="" ;; esac   # no "..", no hidden or odd names
+  [ "${#p_task}" -le 128 ] || p_task=""                          # gate.mjs PLAIN_NAME's 128-character cap
+  brief=""
+  [ -n "$p_task" ] && [ -f ".aid/pipeline/$p_task/brief.md" ] && brief=".aid/pipeline/$p_task/brief.md"
+  [ -z "$brief" ] && brief=$(ls .aid/pipeline/*/brief.md 2>/dev/null | head -1)
   if [ -n "$brief" ] && [ -f "$brief" ]; then
     sidecar="$(dirname "$brief")/brief.sha256"
     cur_hash=$(sha256_of "$brief")
@@ -537,7 +753,7 @@ if [ -d ".aid/pipeline" ]; then
       if [ -f "$sidecar" ]; then
         rec_hash=$(cut -d' ' -f1 < "$sidecar" 2>/dev/null)
         if [ -n "$rec_hash" ] && [ "$rec_hash" != "$cur_hash" ]; then
-          brief_warn="*** WARNING: $brief was MODIFIED mid-run - the frozen intent no longer matches the hash recorded at $sidecar (was $rec_hash, now $cur_hash). The pipeline brief is supposed to be immutable once frozen; re-confirm this change was intended. ***
+          brief_warn="${brief_warn}*** WARNING: $brief was MODIFIED mid-run - the frozen intent no longer matches the hash recorded at $sidecar (was $rec_hash, now $cur_hash). The pipeline brief is supposed to be immutable once frozen; re-confirm this change was intended. ***
 "
         fi
       else
@@ -556,14 +772,7 @@ if [ -d ".aid/pipeline" ]; then
     if grep -q '"pipeline_status": *"running"' "$state" 2>/dev/null; then
       # G5-02: a run left "running" by ANOTHER session (crash, closed window) or untouched for more
       # than 6 h is STALE. It must not block every later Stop forever; the human is told instead.
-      stale_why=""
-      pay_sid=$(printf '%s' "$input" | _json_str session_id)
-      run_sid=$(_json_str session_id < "$state")
-      if [ -n "$pay_sid" ] && [ -n "$run_sid" ] && [ "$pay_sid" != "$run_sid" ]; then
-        stale_why="it was started by another session"
-      elif [ "$state_m" -gt 0 ] && [ $(( $(date +%s) - state_m )) -gt 21600 ]; then
-        stale_why="it was last updated more than 6 hours ago"
-      fi
+      stale_why=$(_run_stale_why "$state" "$state_m")
       if [ -n "$stale_why" ]; then
         msg="${brief_warn}dev-pipeline-gate: .aid/pipeline/state.json says a pipeline run is 'running', but it is STALE ($stale_why), so this Stop is not blocked. Run /pipeline-status to inspect it, or /pipeline to resume or finish it. $count source file(s) changed - $checks_summary."
         printf '{"systemMessage":%s}\n' "$(printf '%s' "$msg" | json_enc)"
@@ -577,7 +786,7 @@ if [ -d ".aid/pipeline" ]; then
         printf '{"systemMessage":%s}\n' "$(printf '%s' "$msg" | json_enc)"
         exit 0
       fi
-      block "${brief_warn}Stop blocked: a source file is newer than .aid/pipeline/state.json while a pipeline run is ACTIVE, so changes look unvalidated. Run /pipeline (CODE_REVIEW -> TDD -> TEST_REVIEW) to validate, then finish. NOTE: this can also be a benign post-AR-restore state - it self-clears once /pipeline writes state.json last."
+      block "${brief_warn}Stop blocked: a source file is newer than .aid/pipeline/state.json while a pipeline run is ACTIVE, so changes look unvalidated. Run /pipeline (record the remaining steps through gate.mjs in order: CODE_REVIEW -> AR_DESIGN -> TDD -> ...) to validate, then finish. NOTE: this can also be a benign post-AR-restore state - it self-clears once /pipeline writes state.json last."
     fi
     msg="${brief_warn}dev-pipeline-gate: $count source file(s) newer than the last (non-running) pipeline state - $checks_summary; validate/commit at your own pace."
     printf '{"systemMessage":%s}\n' "$(printf '%s' "$msg" | json_enc)"
@@ -591,7 +800,10 @@ if [ -d ".aid/pipeline" ]; then
 Changed:
 $files"
   else
-    msg="${brief_warn}Validated: $checks_summary + /pipeline fresh for $count changed file(s) (NOT committed - your call). Review the diff, then commit yourself.
+    v_head="Validated: $checks_summary + /pipeline fresh"
+    # A Phase 5 missing-steps notice and "validated" never go in one message.
+    [ -n "${c7_missing:-}" ] && v_head="Language checks: $checks_summary; pipeline steps are still missing (see above)"
+    msg="${brief_warn}${v_head} for $count changed file(s) (NOT committed - your call). Review the diff, then commit yourself.
 Changed:
 $files"
   fi

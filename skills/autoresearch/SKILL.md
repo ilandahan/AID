@@ -55,8 +55,10 @@ fixed harness, rubric/KPIs, composite formula, and hard constraints**:
    `AR_DESIGN` (after CODE_REVIEW), `AR_FUNCTION` (after TDD), and `AR_ACCEPTANCE` (after
    PHASE_GATE). The orchestrator passes the mode and fills all placeholders from
    `.aid/context.json` + `.aid/pipeline/config.json`. On stop the runner FIRST restores the
-   editable set to the best-kept version, THEN logs final scores to `step_history` and writes
-   `.aid/pipeline/state.json` **unconditionally as the FINAL action — after the last source
+   editable set to the best-kept version, THEN records the step with
+   `node "${CLAUDE_PLUGIN_ROOT}/skills/pipeline-orchestrator/gate.mjs" --record <AR_STEP> --result <R>`
+   (the gate writes the `step_history` row and `.aid/pipeline/state.json`; never hand-write them)
+   **unconditionally as the FINAL action — after the last source
    mutation of ANY kind** (kept edit, revert/restore `cp`, or crash restore), so the Stop hook
    (`dev-pipeline-gate.sh`) freshness check still passes (newest source mtime <= state mtime).
 
@@ -170,7 +172,8 @@ below is identical across modes.
    the score: the active mode's **criteria YAML** plus the plugin's
    `agents/reflection-agent.md` (concatenate the files in a
    fixed order, then hash). Record it in `state.json` under
-   `state.autoresearch.<mode>.rubric_sha256` and note it in the stop summary. The whole point of
+   `state.autoresearch.<mode>.rubric_sha256` (the runner's own namespace, which the gate never
+   reads or writes; the one state.json field written by hand besides `step_summaries`) and note it in the stop summary. The whole point of
    the keep/revert loop is comparing scores across iterations against a FIXED harness — if the
    criteria YAML or the agent prompt change mid-pass, every score before and after the change is
    **incomparable** and the loop's keep decisions are meaningless. Therefore `verify-run.sh`
@@ -217,7 +220,7 @@ For each iteration:
    - **Restore robustness (every restore `cp -p`):** check the exit status of EVERY restore
      `cp -p`. If ANY restore fails, do NOT advance on a mixed/partial tree: set the distinct
      loud status `restore-failed`, append the row, and **HALT the pass immediately** (then jump
-     to the stop sequence so `state.json` is still written last).
+     to the stop sequence so the gate still runs last).
    - **Function mode only:** a test going from green to red is an **automatic revert** regardless
      of the quality sub-score (the per-pass composite already zeroes out via the Tier-1 hard
      gate); log it as `status = reverted-redtest`, restore from snapshot, `consecutive_reverts += 1`.
@@ -294,19 +297,22 @@ version** (the highest-scoring `kept` snapshot, or the baseline if nothing was k
 each file with `cp -p <snapshot> "$F"` (preserve mtime so a restored file never reads newer than
 `state.json`), and **check the exit status of EVERY restore `cp -p`**; if ANY restore fails, set
 the distinct loud status `restore-failed` and **HALT** (do not advance on a mixed tree) — but
-STILL proceed to write `state.json` last (step 3). Before the baseline fallback, `test -r` the
+STILL run the gate as the last step (step 3), recording `--result ESCALATE --reason "restore-failed"`. Before the baseline fallback, `test -r` the
 target snapshot first and surface an explicit error if it is **absent or unreadable**, rather
 than `cp`-ing a missing path. (2) summarize: starting composite, final `best_score`, count of
 `kept` vs `reverted` vs `crash`, the top kept changes by delta, and which stop condition fired;
-(3) in pipeline mode, write the final scores to `step_history` and write
-`.aid/pipeline/state.json` **UNCONDITIONALLY as the FINAL action — after the last source mutation
+(3) in pipeline mode, run `gate.mjs --record <AR_STEP> --result <R>` (AR_DESIGN/AR_FUNCTION
+`DONE`, AR_ACCEPTANCE `PASS|GAP`; on any HALT status (`restore-failed`, `rubric-tampered`, the
+AR-3 round cap) `--result ESCALATE --reason "<status>"` instead, never DONE: that opens an
+escalation for the user and the next step stays refused), which writes the `step_history` row and
+`.aid/pipeline/state.json`, **UNCONDITIONALLY as the FINAL action — after the last source mutation
 of ANY kind** (kept edit, revert/restore `cp -p`, or crash restore), so the Stop hook does not
 re-block. Because a plateau stop often fires right after a run of reverts (whose restore `cp -p`
 sets the source mtime to the snapshot's preserved mtime), the state.json write MUST be the last
 disk write of the pass — never conditioned on the last write being a kept edit. **Verify the
-write symmetrically with the restore checks:** check the exit status of the `state.json` write
-(prefer write-to-temp then atomic rename) and re-read it to confirm it parses and its mtime ≥ the
-newest source mtime. If the write fails, set the distinct loud status `state-write-failed` and
+write symmetrically with the restore checks:** check the gate's exit status (0 = DONE/PASS recorded, 1 = GAP recorded, 2 = ESCALATE recorded
+or an escalation already open, 3 = refused and NOTHING written) and re-read `state.json` to confirm it parses and its mtime ≥ the
+newest source mtime. If the gate exits 3 or the re-read fails, set the distinct loud status `state-write-failed` and
 surface it — do NOT rely on the downstream Stop gate, whose "re-run /pipeline" message would
 otherwise mask a genuinely failed write.
 

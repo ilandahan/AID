@@ -47,9 +47,9 @@ Iterations:
   API Fix: [N]/[max]  E2E Fix: [N]/[max]
 
 Step History:
-  1. DEVELOP > PASS
-  2. CODE_REVIEW > FAIL (1 CRITICAL)
-  3. FIX_CODE > done
+  1. DEVELOP > DONE
+  2. CODE_REVIEW > FIX (1 CRITICAL)
+  3. FIX_CODE > DONE
   4. CODE_REVIEW > PASS
   ...
 

@@ -189,9 +189,9 @@ If `.aid/pipeline/state.json` exists with `pipeline_status: "running"`, Phase 5 
 
 | Without Pipeline | With Pipeline |
 |-----------------|---------------|
-| Manual test execution order | Pipeline enforces API_TESTS > E2E_TESTS > CERTIFICATION |
+| Manual test execution order | Pipeline enforces AR_ACCEPTANCE > API_TESTS > E2E_TESTS > CERTIFICATION |
 | Developer decides when to fix | Pipeline enforces fix-and-retry loops |
-| Manual certification | Automated CERTIFICATION step with coverage verification |
+| Manual certification | `gate.mjs --record CERTIFICATION --result PASS`, refused until `gate.mjs --check-complete --before CERTIFICATION` is clean |
 
 Unchanged by the pipeline: Cucumber acceptance verification, QA testing checklist, release process, phase gate checklist.
 

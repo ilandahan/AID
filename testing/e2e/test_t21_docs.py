@@ -88,6 +88,11 @@ def test_t21_gate_behaves_as_documented(tmp_path):
     pipe = tmp_path / ".aid" / "pipeline"
     pipe.mkdir(parents=True)
     (pipe / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+    # T22: the default config turns enforce_order on, so CODE_REVIEW needs a DEVELOP first. Record it the
+    # way a real run starts, so the brake is still tested on the config new projects get.
+    d = subprocess.run(["node", str(GATE), "--record", "DEVELOP", "--result", "DONE", "--task", "t1",
+                        "--root", str(tmp_path)], capture_output=True, text=True, encoding="utf-8", timeout=60)
+    assert d.returncode == 0, d.stdout + d.stderr
 
     r1 = _gate(tmp_path)                                  # $0.10: warns only
     assert r1.returncode == 0, r1.stdout + r1.stderr

@@ -38,6 +38,7 @@
     }
   },
   "auto_advance_phase": true,
+  "enforce_order": true,
   "autoresearch": {
     "kpi_target": 9.5,
     "ar_design": {

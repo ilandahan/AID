@@ -37,6 +37,9 @@ command -v node >/dev/null 2>&1 || { echo "ABORT: no node on PATH (uname=$(uname
 [ -f "$HOOK" ] || { echo "ABORT: hook not found at $HOOK (HOME=$HOME) — not scoring any assertion"; exit 1; }
 
 SANDBOX=$(mktemp -d)
+# gate.mjs appends every scored --step to <home>/.claude/loop-events.jsonl (the dashboard reads it):
+# give this run a throwaway home so it never writes fake rows into the caller's real file.
+export HOME="$SANDBOX/home" USERPROFILE="$SANDBOX/home"; mkdir -p "$HOME"
 pass=0; fail=0
 ok()   { echo "  PASS  $1"; pass=$((pass+1)); }
 bad()  { echo "  FAIL  $1"; echo "        got: $2"; fail=$((fail+1)); }
@@ -111,7 +114,7 @@ echo "== 3) Stop hook must now BLOCK the turn (this is the escalation reaching t
 out=$(printf '{}' | bash "$HOOK" 2>/dev/null)
 case "$out" in
   *'"decision":"block"'*ESCALATED*) ok "hook blocks with the escalation reason" ;;
-  *'"decision":"block"'*)           ok "hook blocks (reason text differs)" ;;
+  *'"decision":"block"'*)           bad "hook blocked, but not for the open escalation" "$out" ;;
   *)                                bad "hook did NOT block on an open escalation" "$out" ;;
 esac
 
@@ -227,6 +230,9 @@ node "$GATE" --brief-check brief.bare.md --root "$SANDBOX" >/dev/null 2>&1; rc=$
 # way past the cap and the whole check would be decorative.
 [ "$rc" = 3 ] && ok "an undeclared brief is ERROR (exit 3), not a pass" || bad "expected exit 3, got $rc" "$rc"
 node "$GATE" --resolve "test cleanup" --root "$SANDBOX" >/dev/null 2>&1
+
+echo "== 13) the run wrote its loop events into the sandbox home, not the caller's"
+[ -s "$SANDBOX/home/.claude/loop-events.jsonl" ] && ok "gate events landed in the sandbox home" || bad "no loop events in the sandbox home (HOME/USERPROFILE not isolated: events went to the caller's log)" "$(ls -A "$SANDBOX/home" 2>&1)"
 
 echo
 echo "RESULT: $pass passed, $fail failed"

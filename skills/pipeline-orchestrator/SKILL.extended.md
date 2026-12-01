@@ -83,53 +83,57 @@ Include full output (pass/fail counts, error messages, coverage if available).
 **Trigger:** Developer signals implementation is ready.
 
 **Actions:**
+0. Record the step: `gate.mjs --record DEVELOP` (needs `current_task_id`; it resets the inner counters)
 1. Run `git diff --name-only HEAD` to identify changed files
 2. Read all changed files
 3. Read tech spec excerpt
 4. Read code standards reference
 5. Construct the code-review-agent inputs (its variables)
 6. Spawn it as `aid:code-review-agent` (the plugin's agent; the bare name only on the link-project route, see SKILL.md "How to Spawn Sub-Agents")
-7. Update state: `current_step: "CODE_REVIEW"`, increment `iterations.code_review`
+7. Score it with `gate.mjs --step CODE_REVIEW`; the gate counts the round and writes `current_step`. Never write `current_step` or `iterations` yourself
 
-### CODE_REVIEW → TDD (on PASS)
+### CODE_REVIEW → AR_DESIGN → TDD (on PASS)
 
 **Trigger:** Agent returns `verdict: "PASS"`
 
 **Actions:**
 1. `gate.mjs --step CODE_REVIEW` has already written `last_review_result`, the `step_history` row and the cost (pass `--usage` when known)
 2. Do not write `last_review_result`, `cost` or `step_history` yourself
-3. Update state: `current_step: "TDD"`
-4. Display: "Code review PASSED. Proceeding to TDD..."
+3. Run AR_DESIGN, then record it: `gate.mjs --record AR_DESIGN --result DONE`. TDD is refused until it is recorded
+4. Display: "Code review PASSED. Proceeding to AR_DESIGN..."
 
 ### CODE_REVIEW → FIX_CODE (on FAIL)
 
 **Trigger:** Agent returns `verdict: "FAIL"` OR `scores.overall < config.thresholds.code_review_pass`
 
 **Actions:**
-1. Check `iterations.code_review` < `max_iterations.code_review`
-2. If at max → ESCALATE
+1. `gate.mjs --step CODE_REVIEW` decides: exit 1 = FIX (rounds left), exit 2 = ESCALATE (cap spent;
+   the gate opened `ESCALATION.json`, so stop and show the user the resolve line)
+2. Never read or compare the counters yourself
 3. Keep the FULL review result (including scores, score_justification, biggest_gaps) for the fix step; `last_review_result` is written by `gate.mjs`
 4. Display full review context using the FIX_CODE template from SKILL.md:
    - Overall score and per-category scores
    - Score justification and biggest gaps
    - All `action_required` items with file:line references
    - Which categories need the most improvement (lowest scores)
-5. Update state: `current_step: "FIX_CODE"`
+5. `gate.mjs` has already set `current_step: "FIX_CODE"`; do not write it
 6. Developer applies fixes, prioritizing lowest-scoring categories
-7. After fixes → return to CODE_REVIEW (loop)
+7. After fixes → `gate.mjs --record FIX_CODE`, then return to CODE_REVIEW (loop). The re-review is refused without this row
 
-### TDD → VISUAL_QA (on PASS)
+### TDD → AR_FUNCTION → VISUAL_QA (on PASS)
 
 **Trigger:** All tests pass (exit code 0)
 
 **Actions:**
-1. Capture test output
+1. Capture test output and record it: `gate.mjs --record TDD --result PASS`. Then run AR_FUNCTION and record `gate.mjs --record AR_FUNCTION --result DONE`
 2. Check if VISUAL_QA should run:
    - `config.visual_qa.enabled` must be `true`
    - If `config.visual_qa.skip_if_no_ui_changes` is `true`, check if any changed files are in `src/components/`, `src/pages/`, or contain JSX/TSX → if no UI files changed, skip to TEST_REVIEW
+   - `config.visual_qa.enabled: false` is a skip too
 3. Check prerequisites: dev server running + Chrome DevTools MCP available
 4. If prerequisites fail → skip VISUAL_QA with warning, advance to TEST_REVIEW
-5. If all checks pass → Update state: `current_step: "VISUAL_QA"`, proceed to visual-qa-agent spawn
+5. Every skip in steps 2-4 is recorded: `gate.mjs --record VISUAL_QA --result SKIPPED --reason "<why>"`. TEST_REVIEW is refused without it
+6. If all checks pass → proceed to visual-qa-agent spawn (the gate writes `current_step`)
 
 ### VISUAL_QA → TEST_REVIEW (on PASS)
 
@@ -138,7 +142,7 @@ Include full output (pass/fail counts, error messages, coverage if available).
 **Actions:**
 1. `gate.mjs --step VISUAL_QA` has already written `last_review_result` and the cost
 2. Pass lighthouse scores inside `--scores` so the gate keeps them in `step_history`
-3. Update state: `current_step: "TEST_REVIEW"`
+3. The gate has set `current_step: "TEST_REVIEW"`; do not write it
 4. Display: "Visual QA PASSED (X.X/10). Lighthouse: A11y X, SEO X, BP X. Proceeding to test review..."
 
 ### VISUAL_QA → FIX_VISUAL (on FAIL)
@@ -146,13 +150,13 @@ Include full output (pass/fail counts, error messages, coverage if available).
 **Trigger:** Agent returns `verdict: "FAIL"` OR `scores.overall < config.thresholds.visual_qa_pass`
 
 **Actions:**
-1. Check `iterations.visual_qa` < `max_iterations.visual_qa`
-2. If at max → ESCALATE
+1. `gate.mjs --step VISUAL_QA` decides: exit 1 = FIX (rounds left), exit 2 = ESCALATE (cap spent)
+2. Never read or compare the counters yourself
 3. Keep the FULL review result (including scores, lighthouse, issues, testing_summary) for the fix step; `last_review_result` is written by `gate.mjs`
 4. Display full review context using the FIX_VISUAL template from SKILL.md
-5. Update state: `current_step: "FIX_VISUAL"`
+5. `gate.mjs` has already set `current_step: "FIX_VISUAL"`; do not write it
 6. Developer applies visual fixes, prioritizing functionality > craft > design quality
-7. After fixes → return to VISUAL_QA (loop)
+7. After fixes → `gate.mjs --record FIX_VISUAL`, then return to VISUAL_QA (loop)
 
 ### TEST_REVIEW (unchanged) — on PASS
 
@@ -161,41 +165,43 @@ Include full output (pass/fail counts, error messages, coverage if available).
 **Trigger:** Tests fail (non-zero exit code)
 
 **Actions:**
-1. Check `iterations.test_fix` < `max_iterations.test_fix`
-2. If at max → ESCALATE
+1. Record it: `gate.mjs --record TDD --result FAIL`. The gate counts `iterations.test_fix`
+2. If it is at `max_iterations.test_fix`, the gate returns ESCALATE (exit 2) → stop
 3. Display failing test output
-4. Update state: `current_step: "FIX_TESTS"`
+4. The gate has set `current_step`; do not write it
 5. Developer fixes tests
-6. After fixes → re-run tests (TDD loop)
+6. After fixes → `gate.mjs --record FIX_TESTS`, then re-run tests (TDD loop)
 
 ### TEST_REVIEW → PHASE_GATE (on PASS)
 
 **Trigger:** Agent returns `verdict: "PASS"`
 
 **Actions:**
-1. Store review result
-2. Update state: `current_step: "PHASE_GATE"`
+1. `gate.mjs --step TEST_REVIEW` has already stored the review result
+2. The gate has set `current_step: "PHASE_GATE"`; do not write it
 3. Spawn `aid:qa-validator-agent` (the plugin's agent; the bare name only on the link-project route)
 
-### PHASE_GATE → API_TESTS (on PASS)
+### PHASE_GATE → AR_ACCEPTANCE → API_TESTS (on PASS)
 
 **Trigger:** QA validator returns `verdict: "PASS"` or `can_proceed: true`
 
 **Actions:**
-1. Update state: `current_phase: 5`, `current_step: "API_TESTS"`
+1. Run AR_ACCEPTANCE and record it: `gate.mjs --record AR_ACCEPTANCE --result PASS` (GAP sends the work back to DEVELOP). API_TESTS is refused until it passes
 2. Display: "Phase 4 complete. Advancing to Phase 5: QA & Ship"
-3. Reset Phase 5 iteration counters
+3. `gate.mjs --step PHASE_GATE` PASS has reset the Phase 5 counters (`api_fix`, `e2e_fix`); do not reset them yourself
 
 ### → DEVELOP (backward, on PHASE_GATE FAIL re-examine OR AR_ACCEPTANCE gap re-enter)
 
 **Trigger:** Transition INTO DEVELOP from PHASE_GATE (FAIL re-examine) OR AR_ACCEPTANCE (gap re-enter)
 
 **Actions:**
-1. Reset Phase 4/5 inner iteration counters: set `iterations.code_review`, `iterations.test_fix`, `iterations.test_review`, and `iterations.ar_design` to 0
+1. Record a new `gate.mjs --record DEVELOP`. It resets the inner counters `iterations.code_review`, `iterations.test_fix`, `iterations.test_review`, and `iterations.ar_design` to 0; never set them yourself
 2. The OUTER counters `iterations.phase_gate_reexamine` and `iterations.ar_acceptance_rounds` PERSIST — they are the real loop bound that guarantees termination
-3. This mirrors the forward "Reset Phase 5 iteration counters" rule so the backward boundary is symmetric
+3. This mirrors the forward boundary, where a PHASE_GATE PASS resets the Phase 5 counters, so the two directions are symmetric
 
 ### Phase 5 transitions follow the same PASS/FAIL pattern.
+
+Record each run: `gate.mjs --record API_TESTS --result PASS|FAIL`, then `gate.mjs --record E2E_TESTS --result PASS|FAIL` (or `--result SKIPPED --reason "<why>"`). A FAIL counts `api_fix`/`e2e_fix` and escalates at the cap. After a fix, record `FIX_API_TESTS` / `FIX_E2E_TESTS` the same way.
 
 ### CERTIFICATION
 
@@ -207,7 +213,7 @@ Include full output (pass/fail counts, error messages, coverage if available).
    - `npm run cucumber` (cucumber)
 2. Run `npm test -- --coverage` for coverage report
 3. Verify coverage >= `min_coverage_percent` threshold
-4. If all pass: set `pipeline_status: "completed"`, archive to `history.json`
+4. If all pass: run `gate.mjs --check-complete --before CERTIFICATION` (exit 0 = clean; a bare `--check-complete` also lists CERTIFICATION itself, so it cannot be clean yet). Then `gate.mjs --record CERTIFICATION --result PASS` sets `pipeline_status: "completed"` (never set it yourself; it is refused while anything is missing). Archive to `history.json`
 5. Generate certification report
 6. RETRO/SYNTHESIS (terminal, CERTIFICATION → DONE):
    - Write `.aid/pipeline/<task_id>/retro.md` aggregating `step_summaries` + `final_scores` + AR gap reasons (AR_DESIGN/AR_FUNCTION/AR_ACCEPTANCE keep/revert reasons) into a short, human-readable narrative
@@ -269,7 +275,7 @@ If `.aid/pipeline/config.json` doesn't exist:
 
 If test command fails with "command not found":
 - Display: "Test command `[command]` not found. Update `.aid/pipeline/config.json` test_commands."
-- Set `pipeline_status: "paused"`
+- Set `pipeline_status: "paused"` (an allowed hand write: the Stop hook does not block a paused run; set it back to `"running"` when the user has fixed the config)
 - Wait for user to fix config
 
 ---
@@ -321,9 +327,9 @@ Iterations:
   E2E Fix: [N]/[max]
 
 Step History:
-  1. DEVELOP → PASS (10:00)
-  2. CODE_REVIEW → FAIL — 5.8/10 [security: 4, quality: 7, arch: 7, docs: 5] (10:05)
-  3. FIX_CODE → done (10:10)
+  1. DEVELOP → DONE (10:00)
+  2. CODE_REVIEW → FIX — 5.8/10 [security: 4, quality: 7, arch: 7, docs: 5] (10:05)
+  3. FIX_CODE → DONE (10:10)
   4. CODE_REVIEW → PASS — 7.6/10 [security: 8, quality: 7, arch: 8, docs: 7] (10:15)
   ...
 

@@ -33,7 +33,7 @@ Cost Breakdown:
   PHASE_GATE:       $X.XX
 
 Options:
-  1. /pipeline resume — Continue (raises limit by 50%)
+  1. ! node "${CLAUDE_PLUGIN_ROOT}/skills/pipeline-orchestrator/gate.mjs" --resolve "<what was decided>" — Continue with a new budget (the user runs it)
   2. /pipeline abort — Stop pipeline, save progress
 ```
 
@@ -43,15 +43,9 @@ A cost warning (non-blocking) is shown at `warn_at_usd`.
 
 ## Escalation Procedure
 
-### Step 1: Update State
+### Step 1: State Is Already Updated
 
-```json
-{
-  "pipeline_status": "ESCALATED",
-  "current_step": "ESCALATED",
-  "last_updated": "[now]"
-}
-```
+`gate.mjs` did this when it returned ESCALATE (exit 2): `pipeline_status: "escalated"`, `current_step: "ESCALATED"`, and an open `.aid/pipeline/ESCALATION.json`. Do not write state yourself. With `enforce_order: true`, every `--step`/`--record` is refused (exit 2) until the user resolves. (A legacy project without `enforce_order` gets the ESCALATION.json and the Stop-hook block, but not the status fields or the refusal.)
 
 ### Step 2: Build Summary
 
@@ -80,19 +74,26 @@ Persistent Issues (not resolved across attempts):
 
 Biggest Gaps: [from last review biggest_gaps]
 
-Options:
-  1. Resume — Reset this step's counter and try again
-     Usage: Reply "resume" or "/pipeline resume"
+You decide by running this line yourself (the agent never runs it):
+  ! node "${CLAUDE_PLUGIN_ROOT}/skills/pipeline-orchestrator/gate.mjs" --resolve "<what was decided>"
 
-  2. Override — Skip this step with documented justification
-     Usage: Reply "override: [reason]" or "/pipeline override [reason]"
-     Note: Override is logged in step_history with your justification
+Options (the note you pass):
+  1. Resume — Try this step again
+     Usage: "resume: [what changes]"
+     Note: The gate logs a RESOLVED_RETRY row and resets this step's counter (a cost brake keeps it), so the step gets
+     a fresh set of rounds
 
-  3. Reset — Reset ALL counters and restart from DEVELOP
-     Usage: Reply "reset" or "/pipeline reset"
+  2. Override — Continue past this step with documented justification
+     Usage: "accept: [reason]" (the note must start with "accept")
+     Note: The gate logs it in step_history as a RESOLVED_ACCEPT row with your justification
+
+  3. Reset — Restart from a new DEVELOP (it resets the inner counters)
+     Usage: "reset: [reason]"
 
   4. Abort — Stop the pipeline entirely
-     Usage: Reply "abort" or "/pipeline abort"
+     Usage: "abort: [reason]" (the note must start with "abort")
+     Note: The gate logs a RESOLVED_ABORT row and sets `pipeline_status: "aborted"`; the Stop hook
+     no longer blocks on the run
 ```
 
 ### Step 4: Wait for User Decision
@@ -103,31 +104,26 @@ Do NOT proceed automatically. The pipeline is paused until the user responds.
 
 ## Handling User Responses
 
+In every case the user's resolve closes the escalation. Never reset counters, set `pipeline_status` or `current_step`, or append to `step_history` yourself: the resolve's own gate row sets `pipeline_status` (`running` after resume, override or reset; `aborted` after abort).
+
 ### Resume
 
-1. Reset the specific counter to 0: `iterations[counter] = 0`
-2. Set `pipeline_status: "running"`
-3. Return to the failing step (e.g., CODE_REVIEW)
-4. Log in `step_history`: `{ "step": "ESCALATION_RESUME", "note": "User resumed [step]" }`
+1. Return to the failing step (e.g., CODE_REVIEW) and run it through the gate again
 
 ### Override
 
-1. Log in `step_history`: `{ "step": "ESCALATION_OVERRIDE", "note": "User skipped [step]: [justification]" }`
-2. Set `pipeline_status: "running"`
-3. Advance to the NEXT step in the sequence
-4. Display warning: "Step [X] overridden. Justification logged."
+1. The user's note starts with "accept"; the gate records a `RESOLVED_ACCEPT` row for the step
+2. Advance to the NEXT step in the sequence
+3. Display warning: "Step [X] overridden. Justification logged."
 
 ### Reset
 
-1. Reset ALL iteration counters to 0
-2. Set `pipeline_status: "running"`, `current_step: "DEVELOP"`
-3. Log in `step_history`: `{ "step": "ESCALATION_RESET", "note": "User reset pipeline" }`
+1. Record a new `gate.mjs --record DEVELOP`; it resets the inner counters and restarts the chain
 
 ### Abort
 
-1. Set `pipeline_status: "completed"` (with note: aborted)
+1. The gate has set `pipeline_status: "aborted"` and refuses every step except a new `--record DEVELOP`, which starts a new run. Do not set `pipeline_status: "completed"`: only `gate.mjs --record CERTIFICATION --result PASS` writes it
 2. Archive to `history.json` with abort flag
-3. Log in `step_history`: `{ "step": "ESCALATION_ABORT", "note": "User aborted pipeline" }`
 
 ---
 

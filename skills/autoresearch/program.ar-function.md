@@ -276,14 +276,16 @@ the last disk write is often a revert, not a kept edit. THEREFORE, on stop, in t
 
 1. **FIRST**, restore the editable (mutable) set to the **best-kept** version (the source
    that produced `best_composite`). This is the last source mutation of the pass.
-2. **THEN write `state.json`/`step_history` UNCONDITIONALLY as the FINAL action** — after
+2. **THEN run `gate.mjs --record AR_FUNCTION --result DONE` UNCONDITIONALLY as the FINAL
+   action** (`--result ESCALATE --reason "<status>"` instead of DONE when the pass HALTed:
+   `restore-failed` or `rubric-tampered`; the gate opens an escalation for the user) (the gate writes `state.json` and the `step_history` row; never hand-write them) — after
    the last source mutation of ANY kind (a kept edit, a revert/restore `cp`, or a crash
    restore). Writing it unconditionally last guarantees the freshness check sees
    `newest_source_mtime ≤ state_mtime` and does NOT re-block.
 3. **Safety contract — follow `autoresearch/SKILL.md`'s loop spine; this file does NOT restate
    it in full.** Restore with `cp -p` and check the exit status of EVERY restore (`test -r` the
    target before any baseline fallback; on any failure HALT with status `restore-failed`). After
-   writing `state.json`, verify exit status + re-read/parse + mtime ≥ newest source (on failure
+   the gate runs, verify its exit status (3 = refused, nothing written) + re-read/parse + mtime ≥ newest source (on failure
    HALT with status `state-write-failed`). And re-verify the rubric fingerprint before each
    official score (HALT `rubric-tampered` on mismatch). The ordering note above is necessary but
    NOT the whole contract — the SKILL.md loop spine is authoritative for these checks.

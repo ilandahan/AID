@@ -330,9 +330,17 @@ def test_t15_21_plan_hook_passes_session_id_to_init(tmp_path):
     project.mkdir()
     sid = '0f8fad5b-d9cb-469f-a165-70867728950e'
     ctx = json.loads(_plan(project, sid=sid).stdout)['hookSpecificOutput']['additionalContext']
-    assert f'session_id={sid}' in ctx, ctx
-    with open(os.path.join(SKILL_DIR, 'SKILL.md'), encoding='utf-8') as f:
-        assert '"session_id"' in f.read()
+    # T22: the session id reaches the agent inside the gate command that starts the task. Run that
+    # command (task id filled in) and check the gate bound the run to this session.
+    m = re.search(r'--record DEVELOP --task <task_id> --session (\S+)', ctx)
+    assert m, ctx
+    (project / '.aid' / 'pipeline').mkdir(parents=True, exist_ok=True)   # step 1 bootstraps the config
+    shutil.copy(os.path.join(SKILL_DIR, 'config.default.json'), project / '.aid' / 'pipeline' / 'config.json')
+    r = subprocess.run(['node', os.path.join(SKILL_DIR, 'gate.mjs'), '--record', 'DEVELOP', '--task', 't1', '--session', m.group(1),
+                        '--root', str(project)], capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0, (r.stdout, r.stderr)
+    state = json.loads((project / '.aid' / 'pipeline' / 'state.json').read_text(encoding='utf-8'))
+    assert state['session_id'] == sid, state
 
 
 # ---------------------------------------------------------------- T15-22

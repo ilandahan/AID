@@ -185,8 +185,8 @@ When the automated pipeline is active (`.aid/pipeline/state.json` exists with `p
 | Without Pipeline | With Pipeline |
 |-----------------|---------------|
 | Developer decides when to review | Pipeline enforces CODE_REVIEW after DEVELOP |
-| Developer decides when to write tests | Pipeline enforces TDD after CODE_REVIEW passes |
-| Developer decides when to validate | Pipeline enforces TEST_REVIEW + PHASE_GATE |
+| Developer decides when to write tests | Pipeline enforces AR_DESIGN, then TDD, after CODE_REVIEW passes |
+| Developer decides when to validate | Pipeline enforces AR_FUNCTION > VISUAL_QA > TEST_REVIEW > PHASE_GATE |
 | Manual flow | Automated state machine with retry loops |
 
 Unchanged under pipeline: TDD workflow (RED-GREEN-REFACTOR), code quality standards, QA gate enforcement (same qa-validator-agent), documentation standards.

@@ -218,7 +218,16 @@ def test_t16_22_freshness_block_reason_is_ascii(probe):
     assert 'WARNING' in reason and 'MODIFIED mid-run' in reason, reason
     assert reason.isascii(), reason
     assert '\u00e2' not in reason, reason
-    assert 'CODE_REVIEW -> TDD -> TEST_REVIEW' in reason, reason
+    # T22: the step chain the reason names is a contiguous slice of gate.mjs ORDER (read from the producer).
+    order = json.loads(subprocess.run(
+        ['node', '--input-type=module', '-e',
+         f'import {{ ORDER }} from {json.dumps(GATE_MJS.as_uri())}; console.log(JSON.stringify(ORDER))'],
+        capture_output=True, text=True, timeout=60, check=True).stdout)
+    chains = re.findall(r'[A-Z_]{3,}(?:\s*->\s*[A-Z_]{3,})+', reason)
+    assert chains, reason
+    steps = [x.strip() for x in max(chains, key=len).split('->')]
+    i = order.index(steps[0])
+    assert len(steps) >= 3 and order[i:i + len(steps)] == steps, (steps, order)
 
 
 @needs_node

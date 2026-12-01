@@ -6,14 +6,18 @@
 // cannot happen again.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync, existsSync, readFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, existsSync, readFileSync, chmodSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { execFileSync } from "node:child_process";
-import { decide, openEscalation, recordDecision, hasCriticalSecurity, checkBriefScope, mergeReviews, unionFindings, capFromFindings, collectFindings, shouldSpawnDual, mostRecentScore } from "./gate.mjs";
+import { classifyResolve, decide, openEscalation, recordDecision, hasCriticalSecurity, checkBriefScope, mergeReviews, unionFindings, capFromFindings, collectFindings, shouldSpawnDual, mostRecentScore } from "./gate.mjs";
 
 const GATE_MJS = fileURLToPath(new URL("./gate.mjs", import.meta.url));
+// gate.mjs appends every scored --step to <home>/.claude/loop-events.jsonl, which the dashboard reads:
+// every spawned gate gets a throwaway home so a test run never writes into the machine's real file.
+const TEST_HOME = mkdtempSync(join(tmpdir(), "gate-home-"));
+process.on("exit", () => rmSync(TEST_HOME, { recursive: true, force: true }));
 
 const CONFIG = {
   max_iterations: { code_review: 5, test_review: 5, phase_gate_reexamine: 5, visual_qa: 5 },
@@ -556,11 +560,11 @@ test("mostRecentScore: no matching entry returns undefined, never a phantom scor
 
 // ── --should-spawn-dual CLI: corrupt input and malformed usage exit 3, never a silent decision ──
 
-function runGate(args, root) {
+function runGate(args, root, envOverrides = {}) {
   try {
     // GIT_CEILING_DIRECTORIES: a tmpdir inside some outer git repo must not move a test's ledger there.
     const out = execFileSync(process.execPath, [GATE_MJS, ...args, "--root", root],
-      { encoding: "utf8", env: { ...process.env, GIT_CEILING_DIRECTORIES: tmpdir() } });
+      { encoding: "utf8", env: { ...process.env, HOME: TEST_HOME, USERPROFILE: TEST_HOME, GIT_CEILING_DIRECTORIES: tmpdir(), ...envOverrides } });
     return { status: 0, out };
   } catch (err) {
     return { status: err.status, out: (err.stdout ?? "") + (err.stderr ?? "") };
@@ -619,6 +623,20 @@ const t17State = (root) => JSON.parse(readFileSync(join(root, ".aid/pipeline/sta
 const T17_USAGE = JSON.stringify({ input_tokens: 4000, output_tokens: 2000 });
 const T17_USD = (4000 / 1e6) * 5 + (2000 / 1e6) * 25;
 
+test("gate events of a test run land in the fixture home, not the real one", () => {
+  // WHY: the dashboard reads the real ~/.claude/loop-events.jsonl; a suite that spawns the gate with the
+  // caller's home fills it with fake PASS/ESCALATE rows on every run.
+  const root = t17Root("gate-home-probe-");
+  try {
+    const r = runGate(["--step", "CODE_REVIEW", "--scores", '{"overall":9.6}'], root);
+    assert.equal(r.status, 0, r.out);
+    const log = readFileSync(join(TEST_HOME, ".claude/loop-events.jsonl"), "utf8");
+    assert.ok(log.split("\n").some((l) => l && JSON.parse(l).project === root), "this run's event is in the fixture home");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("t17_20: --usage records last_review_result and the cost with default pricing", () => {
   const root = t17Root("gate-t17-cost-");
   try {
@@ -666,7 +684,7 @@ test("t17_20: without --usage the documented estimate is recorded, marked estima
     const s = t17State(root);
     assert.equal(s.cost.per_step.TEST_REVIEW.estimated, true);
     assert.equal(s.cost.total_input_tokens, 4000);
-    assert.ok(s.cost.estimated_cost_usd > 0);
+    assert.ok(Math.abs(s.cost.estimated_cost_usd - T17_USD) < 1e-12, String(s.cost.estimated_cost_usd));
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -696,7 +714,8 @@ test("t17_20: a huge --usage is clamped, so the running cost stays finite and ne
     const s = t17State(root);
     assert.equal(s.cost.total_input_tokens, 2 * 5_000_000);
     assert.equal(s.cost.total_output_tokens, 2 * 5_000_000);
-    assert.ok(Number.isFinite(s.cost.estimated_cost_usd) && s.cost.estimated_cost_usd > 0, String(s.cost.estimated_cost_usd));
+    // Two calls, each clamped to 5,000,000 tokens in and out, at the default 5 / 25 per Mtok = 300.
+    assert.ok(Math.abs(s.cost.estimated_cost_usd - 2 * (5 * 5 + 5 * 25)) < 1e-9, String(s.cost.estimated_cost_usd));
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -792,7 +811,7 @@ test("T21: a scoring run at or above max_per_run_usd escalates and opens ESCALAT
       const e = JSON.parse(readFileSync(t21Escalation(root), "utf8"));
       assert.equal(e.status, "open");
       assert.match(e.why, /^cost brake: \$/);
-      assert.ok(openEscalation(root));
+      assert.deepEqual(openEscalation(root), e);
       const l = JSON.parse(readFileSync(t21Ledger(root), "utf8"));
       assert.equal(l.estimated_cost_usd, T17_USD);
       assert.equal(l.total_input_tokens, 4000);
@@ -1061,6 +1080,1660 @@ test("T21: warn_at_usd adds a warning line and changes nothing else", () => {
     assert.equal(r.status, 0, r.out);
     assert.match(r.out, /cost warning: \$\S+ >= warn \$\S+/);
     assert.equal(existsSync(t21Escalation(root)), false);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// ── T22: the step order, in code (C1-C6). Every root below is a fresh temp dir; nothing reads ambient state. ──
+const T22_CONFIG = {
+  ...CONFIG,
+  max_iterations: { ...CONFIG.max_iterations, test_fix: 2, api_fix: 2, e2e_fix: 2 },
+  enforce_order: true,
+};
+function t22Root(prefix, { enforce = true, state = { current_task_id: "t22", pipeline_status: "running" }, brief = true } = {}) {
+  const root = mkdtempSync(join(tmpdir(), prefix));
+  mkdirSync(join(root, ".aid/pipeline"), { recursive: true });
+  const cfg = enforce ? T22_CONFIG : { ...T22_CONFIG, enforce_order: undefined };
+  writeFileSync(join(root, ".aid/pipeline/config.json"), JSON.stringify(cfg));
+  if (state) writeFileSync(join(root, ".aid/pipeline/state.json"), JSON.stringify(state));
+  if (brief && state?.current_task_id) {
+    mkdirSync(join(root, ".aid/pipeline", state.current_task_id), { recursive: true });
+    writeFileSync(join(root, ".aid/pipeline", state.current_task_id, "brief.md"), "# brief\n");
+  }
+  return root;
+}
+const t22StatePath = (root) => join(root, ".aid/pipeline/state.json");
+const t22State = (root) => JSON.parse(readFileSync(t22StatePath(root), "utf8"));
+const t22Bytes = (root) => readFileSync(t22StatePath(root), "utf8");
+const rec = (root, step, result, ...extra) =>
+  runGate(["--record", step, ...(result ? ["--result", result] : []), ...extra], root);
+const scored = (root, step, scores) => runGate(["--step", step, "--scores", JSON.stringify(scores)], root);
+const check = (root) => runGate(["--check-complete"], root);
+const userResolves = (root, how) => runGate(["--resolve", how], root);
+
+// Each entry runs one step of the full forward chain and must exit 0.
+const CHAIN = [
+  ["DEVELOP", (r) => rec(r, "DEVELOP")],
+  ["CODE_REVIEW", (r) => scored(r, "CODE_REVIEW", { overall: 9.6 })],
+  ["AR_DESIGN", (r) => rec(r, "AR_DESIGN", "DONE")],
+  ["TDD", (r) => rec(r, "TDD", "PASS")],
+  ["AR_FUNCTION", (r) => rec(r, "AR_FUNCTION", "DONE")],
+  ["VISUAL_QA", (r) => scored(r, "VISUAL_QA", { overall: 9.6, verdict: "PASS" })],
+  ["TEST_REVIEW", (r) => scored(r, "TEST_REVIEW", { overall: 9.6 })],
+  ["PHASE_GATE", (r) => scored(r, "PHASE_GATE", { verdict: "PASS" })],
+  ["AR_ACCEPTANCE", (r) => rec(r, "AR_ACCEPTANCE", "PASS")],
+  ["API_TESTS", (r) => rec(r, "API_TESTS", "PASS")],
+  ["E2E_TESTS", (r) => rec(r, "E2E_TESTS", "SKIPPED", "--reason", "no e2e suite in this repo")],
+  ["CERTIFICATION", (r) => rec(r, "CERTIFICATION", "PASS")],
+];
+function chainUpTo(root, stopBefore) {
+  for (const [name, run] of CHAIN) {
+    if (name === stopBefore) return;
+    const r = run(root);
+    assert.equal(r.status, 0, `${name} in the chain: ${r.out}`);
+  }
+}
+const setIterations = (root, patch) => {
+  const s = t22State(root);
+  s.iterations = { ...s.iterations, ...patch };
+  writeFileSync(t22StatePath(root), JSON.stringify(s));
+};
+
+test("T22 C1: TEST_REVIEW right after DEVELOP is refused with exit 3 and state.json untouched", () => {
+  const root = t22Root("gate-t22-c1a-");
+  try {
+    assert.equal(rec(root, "DEVELOP").status, 0);
+    const before = t22Bytes(root);
+    const r = scored(root, "TEST_REVIEW", { overall: 9.6 });
+    assert.equal(r.status, 3, r.out);
+    assert.match(r.out, /out of order: TEST_REVIEW needs VISUAL_QA/);
+    assert.equal(t22Bytes(root), before, "a refusal writes nothing");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("T22 C1: a re-review after FIX needs its FIX_* row first (CODE_REVIEW, VISUAL_QA, TEST_REVIEW)", () => {
+  const root = t22Root("gate-t22-c1b-");
+  try {
+    assert.equal(rec(root, "DEVELOP").status, 0);
+    assert.equal(scored(root, "CODE_REVIEW", { overall: 6 }).status, 1);
+    const r = scored(root, "CODE_REVIEW", { overall: 6 });
+    assert.equal(r.status, 3, r.out);
+    assert.match(r.out, /CODE_REVIEW needs FIX_CODE/);
+    assert.equal(rec(root, "FIX_CODE").status, 0);
+    assert.equal(scored(root, "CODE_REVIEW", { overall: 6 }).status, 1, "with FIX_CODE between, the review is scored again");
+    assert.equal(rec(root, "FIX_CODE").status, 0);
+    assert.equal(scored(root, "CODE_REVIEW", { overall: 9.6 }).status, 0);
+    for (const s of ["AR_DESIGN", "TDD", "AR_FUNCTION"]) assert.equal(rec(root, s, s === "TDD" ? "PASS" : "DONE").status, 0);
+    assert.equal(scored(root, "VISUAL_QA", { overall: 5 }).status, 1);
+    assert.match(scored(root, "VISUAL_QA", { overall: 9.6 }).out, /VISUAL_QA needs FIX_VISUAL/);
+    assert.equal(rec(root, "FIX_VISUAL").status, 0);
+    assert.equal(scored(root, "VISUAL_QA", { overall: 9.6 }).status, 0);
+    assert.equal(scored(root, "TEST_REVIEW", { overall: 5 }).status, 1);
+    assert.match(scored(root, "TEST_REVIEW", { overall: 9.6 }).out, /TEST_REVIEW needs FIX_TEST_CODE/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("T22 C1: without enforce_order the gate behaves as before (empty history PASS, open escalation ignored)", () => {
+  const root = t22Root("gate-t22-legacy-", { enforce: false, state: null });
+  try {
+    assert.equal(scored(root, "PHASE_GATE", { verdict: "PASS" }).status, 0);
+    writeFileSync(join(root, ".aid/pipeline/ESCALATION.json"), JSON.stringify({ status: "open", step: "X" }));
+    assert.equal(scored(root, "CODE_REVIEW", { overall: 9.6 }).status, 0);
+    const s = t22State(root);
+    assert.equal(s.current_step, undefined, "no current_step written without enforce_order");
+    assert.equal(s.step_history.at(-1).recorded_by, "gate.mjs", "rows are still stamped");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("T22: a flag older than T22 still reads a value that starts with -- (a bad --round is a usage error)", () => {
+  // WHY: the "a flag is never a value" rule was put into arg() for every flag, so in a legacy project
+  // `--round "--2"` read as "no --round" and answered DUAL (exit 0) where it was a usage error (exit 3).
+  // The rule belongs to the flags T22 added (see "T22 probe: --reason followed by another flag is no reason").
+  for (const enforce of [false, true]) {
+    const root = t22Root("gate-t22-old-flag-", { enforce });
+    try {
+      const r = runGate(["--should-spawn-dual", "--step", "CODE_REVIEW", "--round", "--2"], root);
+      assert.equal(r.status, 3, `enforce=${enforce}: ${r.out}`);
+      assert.match(r.out, /--round must be a number/, `enforce=${enforce}`);
+      // a second pre-T22 flag, on the scored path: "--x" is the --scores value (not JSON), not a missing --scores
+      const s = runGate(["--step", "CODE_REVIEW", "--scores", "--x"], root);
+      assert.equal(s.status, 3, `enforce=${enforce}: ${s.out}`);
+      assert.match(s.out, /--scores is not JSON/, `enforce=${enforce}`);
+      // --root "--x" is the path ./--x (nothing open there), not "no --root" (the cwd project, which is escalated)
+      writeFileSync(t21Escalation(root), JSON.stringify({ status: "open" }));
+      let rootStatus = 0, rootOut = "";
+      try {
+        rootOut = execFileSync(process.execPath, [GATE_MJS, "--check-escalation", "--root", "--x"],
+          { cwd: root, encoding: "utf8",
+            env: { ...process.env, HOME: TEST_HOME, USERPROFILE: TEST_HOME, GIT_CEILING_DIRECTORIES: tmpdir() } });
+      } catch (err) {
+        rootStatus = err.status;
+        rootOut = (err.stdout ?? "") + (err.stderr ?? "");
+      }
+      assert.equal(rootStatus, 0, `enforce=${enforce}: --root --x read the cwd project: ${rootOut}`);
+      assert.match(rootOut, /no open escalation/, `enforce=${enforce}`);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
+});
+
+test("T22 C1: only gate-stamped rows of THIS task since the latest DEVELOP count", () => {
+  const root = t22Root("gate-t22-window-");
+  try {
+    assert.equal(rec(root, "DEVELOP").status, 0);
+    // a hand-written PASS row, as today's prompts tell agents to write, does not count
+    const s = t22State(root);
+    s.step_history.push({ step: "CODE_REVIEW", task_id: "t22", result: "PASS", scores: { overall: 9.9 } });
+    writeFileSync(t22StatePath(root), JSON.stringify(s));
+    assert.equal(rec(root, "AR_DESIGN", "DONE").status, 3, "hand row ignored");
+    assert.equal(scored(root, "CODE_REVIEW", { overall: 9.6 }).status, 0);
+    assert.equal(rec(root, "AR_DESIGN", "DONE").status, 0);
+    // a new DEVELOP restarts the chain
+    assert.equal(rec(root, "DEVELOP").status, 0);
+    assert.match(rec(root, "TDD", "PASS").out, /TDD needs AR_DESIGN/);
+    assert.equal(rec(root, "AR_DESIGN", "DONE").status, 3);
+    // another task's stamped rows do not count either
+    assert.equal(scored(root, "CODE_REVIEW", { overall: 9.6 }).status, 0);
+    const s2 = t22State(root);
+    s2.current_task_id = "other";
+    writeFileSync(t22StatePath(root), JSON.stringify(s2));
+    assert.equal(rec(root, "AR_DESIGN", "DONE").status, 3, "t22's rows are not task other's");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("T22 C1: an ERROR row after a PASS does not unsatisfy the step", () => {
+  const root = t22Root("gate-t22-error-");
+  try {
+    assert.equal(rec(root, "DEVELOP").status, 0);
+    assert.equal(scored(root, "CODE_REVIEW", { overall: 9.8 }).status, 0);
+    assert.equal(scored(root, "CODE_REVIEW", { overall: null }).status, 3, "reviewer error writes an ERROR row");
+    assert.equal(t22State(root).step_history.at(-1).result, "ERROR");
+    const r = rec(root, "AR_DESIGN", "DONE");
+    assert.equal(r.status, 0, r.out);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("T22: --record with an Object method name as the step is a usage error, not an internal error", () => {
+  // WHY: RECORD_RESULTS["constructor"] is an inherited function, so the unknown-step check passed and the
+  // gate died on allowed.includes with "internal error" where the list of steps was meant.
+  const root = t22Root("gate-t22-proto-step-");
+  try {
+    for (const s of ["constructor", "toString", "__proto__"]) {
+      const before = t22Bytes(root);
+      const r = rec(root, s, "DONE");
+      assert.equal(r.status, 3, `${s}: ${r.out}`);
+      assert.match(r.out, /--record takes one of DEVELOP/, s);
+      assert.doesNotMatch(r.out, /internal error/, s);
+      assert.equal(t22Bytes(root), before, `${s}: nothing written`);
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("T22 C1: steps outside ORDER record without an order check", () => {
+  const root = t22Root("gate-t22-outside-");
+  try {
+    for (const s of ["SELF_REVIEW", "DESIGN_REVIEW"]) {
+      const r = rec(root, s, "PASS");
+      assert.equal(r.status, 0, r.out);
+      assert.equal(t22State(root).step_history.at(-1).step, s);
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("T22 C2: --record result vocabularies, skips and the GAP rule", () => {
+  const root = t22Root("gate-t22-c2-");
+  try {
+    assert.equal(rec(root, "WHATEVER", "PASS").status, 3, "unknown step");
+    assert.equal(rec(root, "CODE_REVIEW", "PASS").status, 3, "scored steps go through --step");
+    chainUpTo(root, "AR_DESIGN");
+    assert.equal(rec(root, "AR_DESIGN", "PASS").status, 3, "AR_DESIGN result is DONE");
+    assert.equal(rec(root, "TDD", "PASS").status, 3, "TDD before AR_DESIGN");
+    assert.equal(rec(root, "AR_DESIGN", "DONE").status, 0);
+    assert.equal(rec(root, "TDD", "SKIPPED", "--reason", "x").status, 3, "TDD is not skippable");
+    assert.equal(rec(root, "TDD", "PASS").status, 0);
+    assert.equal(rec(root, "AR_FUNCTION", "DONE").status, 0);
+    assert.equal(rec(root, "VISUAL_QA", "SKIPPED").status, 3, "a skip needs --reason");
+    const r = rec(root, "VISUAL_QA", "SKIPPED", "--reason", "no UI change in this task");
+    assert.equal(r.status, 0, r.out);
+    const row = t22State(root).step_history.at(-1);
+    assert.equal(row.result, "SKIPPED");
+    assert.equal(row.reason, "no UI change in this task");
+    assert.equal(row.task_id, "t22");
+    assert.equal(row.recorded_by, "gate.mjs");
+    assert.equal(scored(root, "TEST_REVIEW", { overall: 9.6 }).status, 0, "a reasoned skip satisfies the next step");
+    assert.equal(scored(root, "PHASE_GATE", { verdict: "PASS" }).status, 0);
+    assert.equal(rec(root, "AR_ACCEPTANCE", "GAP").status, 1);
+    assert.equal(t22State(root).current_step, "DEVELOP");
+    assert.match(rec(root, "API_TESTS", "PASS").out, /API_TESTS needs AR_ACCEPTANCE/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("T22 C2: TDD FAIL counts toward test_fix and escalates at the cap", () => {
+  const root = t22Root("gate-t22-fail-");
+  try {
+    chainUpTo(root, "TDD");
+    assert.equal(rec(root, "TDD", "FAIL").status, 1);
+    assert.equal(t22State(root).current_step, "FIX_TESTS");
+    assert.equal(rec(root, "TDD", "FAIL").status, 1);
+    assert.equal(t22State(root).iterations.test_fix, 2);
+    const r = rec(root, "TDD", "FAIL");
+    assert.equal(r.status, 2, r.out);
+    assert.equal(openEscalation(root)?.step, "TDD");
+    const s = t22State(root);
+    assert.equal(s.pipeline_status, "escalated");
+    assert.equal(s.current_step, "ESCALATED");
+    assert.equal(s.step_history.at(-1).result, "ESCALATE");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("T22 C2: --record DEVELOP refuses without current_task_id", () => {
+  const root = t22Root("gate-t22-notask-", { state: { pipeline_status: "running" } });
+  try {
+    const before = t22Bytes(root);
+    const r = rec(root, "DEVELOP");
+    assert.equal(r.status, 3, r.out);
+    assert.match(r.out, /current_task_id/);
+    assert.equal(t22Bytes(root), before);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("T22 C3: nothing is recorded while an escalation is open; an accepted resolve lets the chain continue", () => {
+  const root = t22Root("gate-t22-c3-");
+  try {
+    assert.equal(rec(root, "DEVELOP").status, 0);
+    setIterations(root, { code_review: 5 });
+    assert.equal(scored(root, "CODE_REVIEW", { overall: 6 }).status, 2);
+    const before = t22Bytes(root);
+    for (const r of [rec(root, "AR_DESIGN", "DONE"), scored(root, "CODE_REVIEW", { overall: 9.9 }), rec(root, "DEVELOP")]) {
+      assert.equal(r.status, 2, r.out);
+      assert.match(r.out, /ESCALATION OPEN/);
+      assert.match(r.out, /Show this line to the user/);
+    }
+    assert.equal(t22Bytes(root), before, "refusals write nothing");
+    assert.equal(userResolves(root, "accept 6 as tracked debt").status, 0);
+    const row = t22State(root).step_history.at(-1);
+    assert.equal(row.step, "CODE_REVIEW");
+    assert.equal(row.result, "RESOLVED_ACCEPT");
+    assert.equal(row.recorded_by, "gate.mjs");
+    assert.equal(rec(root, "AR_DESIGN", "DONE").status, 0);
+    assert.equal(t22State(root).pipeline_status, "running");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("T22 C3: with enforce_order, a non-object ESCALATION.json (null, [], a string) refuses like an open one", () => {
+  // WHY: the Stop hook blocks on such a file and the resolve path closes it as corrupt; the order guard
+  // reading it as "nothing open" let steps be recorded while every Stop was blocked.
+  for (const body of ["null", "[]", '"x"']) {
+    const root = t22Root("gate-t22-c3-nonobject-");
+    try {
+      assert.equal(rec(root, "DEVELOP").status, 0);
+      writeFileSync(t21Escalation(root), body);
+      const before = t22Bytes(root);
+      const r = rec(root, "DEVELOP");
+      assert.equal(r.status, 2, `${body}: ${r.out}`);
+      assert.match(r.out, /ESCALATION OPEN/, body);
+      assert.equal(t22Bytes(root), before, `${body}: the refusal writes nothing`);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
+});
+
+test("T22: --check-escalation agrees with the order guard on a non-object file only with enforce_order", () => {
+  // WHY: an orchestrator polls --check-escalation before its next call; with enforce_order it said "no open
+  // escalation" (exit 0) for null / [] / "x" while --step and --record refused (exit 2). Legacy keeps exit 0.
+  for (const [enforce, want] of [[true, 2], [false, 0]]) {
+    for (const body of ["null", "[]", '"x"']) {
+      const root = t22Root("gate-t22-check-esc-", { enforce });
+      try {
+        writeFileSync(t21Escalation(root), body);
+        const r = runGate(["--check-escalation"], root);
+        assert.equal(r.status, want, `enforce=${enforce} ${body}: ${r.out}`);
+        if (!enforce) {
+          // the other two legacy readings: enforce_order false, and no config.json at all
+          writeFileSync(join(root, ".aid/pipeline/config.json"), JSON.stringify({ ...T22_CONFIG, enforce_order: false }));
+          assert.equal(runGate(["--check-escalation"], root).status, 0, `false ${body}`);
+          rmSync(join(root, ".aid/pipeline/config.json"));
+          assert.equal(runGate(["--check-escalation"], root).status, 0, `no config ${body}`);
+        }
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    }
+  }
+});
+
+test("T22: --check-escalation reads a bad enforce_order config strictly, as the order guard and the Stop hook do", () => {
+  // WHY: it compared the flag with `=== true` itself, so "true" (a config error everywhere else) or a config
+  // that does not parse read as legacy: "no open escalation" (exit 0) for a file the guard counts as open.
+  for (const cfg of [...["true", null, 1].map((v) => JSON.stringify({ ...T22_CONFIG, enforce_order: v })), "{not json"]) {
+    const root = t22Root("gate-t22-check-esc-err-");
+    try {
+      writeFileSync(join(root, ".aid/pipeline/config.json"), cfg);
+      writeFileSync(t21Escalation(root), "[]");
+      const r = runGate(["--check-escalation"], root);
+      assert.equal(r.status, 2, `${cfg.slice(0, 12)}: ${r.out}`);
+      assert.match(r.out, /ESCALATION OPEN/, cfg.slice(0, 12));
+      // the strict reading still answers the question: no file, or a resolved one, is no open escalation
+      for (const esc of [null, JSON.stringify({ status: "resolved" })]) {
+        if (esc === null) rmSync(t21Escalation(root));
+        else writeFileSync(t21Escalation(root), esc);
+        const n = runGate(["--check-escalation"], root);
+        assert.equal(n.status, 0, `${cfg.slice(0, 12)} / ${esc}: ${n.out}`);
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
+  // a config.json that exists but cannot be read (a directory) is the hook's DIR row: strict too
+  const dir = t22Root("gate-t22-check-esc-dir-");
+  try {
+    rmSync(join(dir, ".aid/pipeline/config.json"));
+    mkdirSync(join(dir, ".aid/pipeline/config.json"));
+    writeFileSync(t21Escalation(dir), "[]");
+    const r = runGate(["--check-escalation"], dir);
+    assert.equal(r.status, 2, r.out);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("T22: with enforce_order, a state.json that is JSON but not an object fails closed (exit 3)", () => {
+  // WHY: --check-complete read null / [] / "x" as "no DEVELOP" (exit 4), so the Stop hook let the turn
+  // end; a scored --step reached the order guard with no state at all. Both must refuse like a parse error.
+  for (const body of ["null", "[]", '"x"']) {
+    const root = t22Root("gate-t22-nonobject-state-");
+    try {
+      writeFileSync(t22StatePath(root), body);
+      const c = runGate(["--check-complete", "--before", "API_TESTS", "--if-enforced"], root);
+      assert.equal(c.status, 3, `${body}: ${c.out}`);
+      assert.match(c.out, /state\.json is not an object/, body);
+      const s = scored(root, "CODE_REVIEW", { overall: 9.9 });
+      assert.equal(s.status, 3, `${body}: ${s.out}`);
+      assert.match(s.out, /cannot be checked against an unreadable state\.json/, body);
+      assert.equal(t22Bytes(root), body, `${body}: nothing written`);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
+});
+
+test("T22 C3: a resolve that does not accept leaves the step unsatisfied", () => {
+  const root = t22Root("gate-t22-c3b-");
+  try {
+    assert.equal(rec(root, "DEVELOP").status, 0);
+    setIterations(root, { code_review: 5 });
+    assert.equal(scored(root, "CODE_REVIEW", { overall: 6 }).status, 2);
+    assert.equal(userResolves(root, "raise the code and re-review").status, 0);
+    assert.equal(t22State(root).step_history.at(-1).result, "RESOLVED_RETRY");
+    assert.equal(rec(root, "AR_DESIGN", "DONE").status, 3);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("T22 C3: a note that merely contains 'accept' (a rejection) does not accept", () => {
+  // WHY (review r3): /\baccept/ matched "not accepted - raise the code", so a rejection let the chain on.
+  for (const how of ["not accepted - raise the code to 9.5", "don't accept, keep fixing", "acceptance criteria unmet"]) {
+    const root = t22Root("gate-t22-c3neg-");
+    try {
+      assert.equal(rec(root, "DEVELOP").status, 0);
+      setIterations(root, { code_review: 5 });
+      assert.equal(scored(root, "CODE_REVIEW", { overall: 6 }).status, 2);
+      assert.equal(userResolves(root, how).status, 0);
+      assert.equal(t22State(root).step_history.at(-1).result, "RESOLVED_RETRY", how);
+      assert.equal(rec(root, "AR_DESIGN", "DONE").status, 3, how);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
+});
+
+test("T22 C3: resolving a cost brake on a PASSING review continues; on a failing review it does not", () => {
+  // WHY (attack r3): the brake rewrote a passing review to ESCALATE; "continue with a new budget"
+  // (the offered choice) left AR_DESIGN refused, so the only way on was a paid re-review.
+  for (const [overall, next] of [[9.6, 0], [6, 3]]) {
+    const root = t22Root("gate-t22-c3cost-");
+    try {
+      const cfgPath = join(root, ".aid/pipeline/config.json");
+      writeFileSync(cfgPath, JSON.stringify({ ...T22_CONFIG, cost_limits: { max_per_run_usd: T17_USD / 2 } }));
+      assert.equal(rec(root, "DEVELOP").status, 0);
+      const r = runGate(["--step", "CODE_REVIEW", "--scores", JSON.stringify({ overall }), "--usage", T17_USAGE], root);
+      assert.equal(r.status, 2, r.out);
+      assert.match(r.out, /cost brake/);
+      assert.equal(userResolves(root, "continue with a new budget").status, 0);
+      assert.equal(rec(root, "AR_DESIGN", "DONE").status, next, `overall ${overall}`);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
+});
+
+test("T22 AR_FUNCTION: an accepted cost-braked PHASE_GATE PASS resets api_fix/e2e_fix like a PASS", () => {
+  // WHY: only result PASS reset them, so after a braked PASS was accepted API_TESTS escalated early on
+  // the previous round's leftover FAILs.
+  const root = t22Root("gate-t22-pg-accept-");
+  try {
+    chainUpTo(root, "PHASE_GATE");
+    writeFileSync(join(root, ".aid/pipeline/config.json"),
+      JSON.stringify({ ...T22_CONFIG, cost_limits: { max_per_run_usd: T17_USD / 2 } }));
+    setIterations(root, { api_fix: 2, e2e_fix: 1 });
+    const r = runGate(["--step", "PHASE_GATE", "--scores", JSON.stringify({ verdict: "PASS" }), "--usage", T17_USAGE], root);
+    assert.equal(r.status, 2, r.out);
+    assert.match(r.out, /cost brake/);
+    assert.equal(userResolves(root, "continue with a new budget").status, 0);
+    assert.equal(t22State(root).step_history.at(-1).result, "RESOLVED_ACCEPT");
+    assert.deepEqual([t22State(root).iterations.api_fix, t22State(root).iterations.e2e_fix], [0, 0]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("T22 AR_FUNCTION: enforced --step whose state.json write fails exits 3, never a pass",
+  { skip: process.getuid?.() === 0 ? "root ignores a read-only file mode" : false }, () => {
+  // WHY: --step printed a warning and still exited 0 (PASS) with no row written; --record already exits 3.
+  const root = t22Root("gate-t22-step-nowrite-");
+  const sp = join(root, ".aid/pipeline/state.json");
+  try {
+    assert.equal(rec(root, "DEVELOP").status, 0);
+    chmodSync(sp, 0o444);
+    const r = scored(root, "CODE_REVIEW", { overall: 9.8 });
+    assert.equal(r.status, 3, r.out);
+    assert.match(r.out, /could not write state\.json/);
+  } finally {
+    chmodSync(sp, 0o644);
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// ── T22 PHASE_GATE r2: the --resolve changes that also apply WITHOUT enforce_order (SKILL.md, "Also changed"). ──
+test("T22 legacy: re-resolving a resolved cost brake exits 3 and does not reset the ledger again", () => {
+  // WHY: before T22 a second --resolve exited 0 and reset the spend ledger again: a way around the $ limit.
+  const root = t21Root("gate-t22-legacy-reresolve-", { max_per_run_usd: T17_USD * 1.5 });
+  try {
+    assert.equal(t21Run(root).status, 0);
+    assert.equal(t21Run(root).status, 2, "the brake trips");
+    assert.equal(runGate(["--resolve", "continue with a new budget"], root).status, 0);
+    assert.equal(t21Run(root).status, 0);
+    const spent = JSON.parse(readFileSync(t21Ledger(root), "utf8")).estimated_cost_usd;
+    assert.ok(Math.abs(spent - T17_USD) < 1e-12, "the first resolve reset the ledger to zero");
+    const again = runGate(["--resolve", "continue with a new budget"], root);
+    assert.equal(again.status, 3, again.out);
+    assert.match(again.out, /nothing open to resolve/);
+    assert.equal(JSON.parse(readFileSync(t21Ledger(root), "utf8")).estimated_cost_usd, spent, "the ledger is untouched");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("T22 legacy: an unreadable config refuses --resolve and leaves the escalation open", () => {
+  // WHY: resolving without the config closed the escalation but could record nothing; refuse instead.
+  const root = t22Root("gate-t22-legacy-badcfg-", { enforce: false });
+  try {
+    writeFileSync(t21Escalation(root), JSON.stringify({ status: "open", why: "threshold", step: "CODE_REVIEW" }));
+    writeFileSync(join(root, ".aid/pipeline/config.json"), "{ not json");
+    const r = runGate(["--resolve", "accept: checked"], root);
+    assert.equal(r.status, 3, r.out);
+    assert.match(r.out, /config unreadable/);
+    assert.equal(JSON.parse(readFileSync(t21Escalation(root), "utf8")).status, "open");
+    rmSync(join(root, ".aid/pipeline/config.json"));   // a missing config refuses the same way
+    const gone = runGate(["--resolve", "accept: checked"], root);
+    assert.equal(gone.status, 3, gone.out);
+    assert.match(gone.out, /config unreadable/);
+    assert.equal(JSON.parse(readFileSync(t21Escalation(root), "utf8")).status, "open");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("T22 legacy: a corrupt ESCALATION.json is closed by --resolve (exit 0, corrupt: true)", () => {
+  // WHY: a corrupt file counts as open everywhere (fail closed), so --resolve must be able to close it;
+  // before T22 it crashed. It records no step row and un-sticks a hand-written "escalated" status.
+  const root = t22Root("gate-t22-legacy-corrupt-", { enforce: false,
+    state: { current_task_id: "t22", pipeline_status: "escalated" } });
+  try {
+    writeFileSync(t21Escalation(root), "{ half a file");
+    const r = runGate(["--resolve", "closing a corrupt file"], root);
+    assert.equal(r.status, 0, r.out);
+    assert.match(r.out, /closed it, no step row recorded/);
+    const e = JSON.parse(readFileSync(t21Escalation(root), "utf8"));
+    assert.deepEqual([e.status, e.corrupt], ["resolved", true]);
+    const s = t22State(root);
+    assert.deepEqual([s.pipeline_status, s.step_history ?? []], ["running", []]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("T22 legacy: valid JSON that is not an object (null, [], a string) is closed like a corrupt file", () => {
+  // WHY: the Stop hook reads such a file as "bad", blocks, and names --resolve as the way out. With a
+  // status check only, null crashed and [] / "x" exited 3 ("already undefined"): a block nothing could clear.
+  for (const body of ["null", "[]", '"x"']) {
+    const root = t22Root("gate-t22-legacy-nonobject-", { enforce: false,
+      state: { current_task_id: "t22", pipeline_status: "escalated" } });
+    try {
+      writeFileSync(t21Escalation(root), body);
+      const r = runGate(["--resolve", "closing a non-object file"], root);
+      assert.equal(r.status, 0, `${body}: ${r.out}`);
+      assert.match(r.out, /not a JSON object\); closed it, no step row recorded/, body);
+      const e = JSON.parse(readFileSync(t21Escalation(root), "utf8"));
+      assert.deepEqual([e.status, e.corrupt], ["resolved", true], body);
+      assert.equal(t22State(root).pipeline_status, "running", body);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
+});
+
+test("T22 legacy: an unexpected internal error exits 3 with its message, not 1", () => {
+  // WHY: exit 1 means FIX / "steps missing" to every caller; a crash must not read as a verdict.
+  // ESCALATION.json as a directory: reading it fails (the corrupt branch), then writing over it throws.
+  const root = t22Root("gate-t22-legacy-throw-", { enforce: false });
+  try {
+    mkdirSync(t21Escalation(root));
+    // AID_GATE_DEBUG is cleared for this call: the developer's own shell setting must not decide the test.
+    const r = runGate(["--resolve", "x"], root, { AID_GATE_DEBUG: "" });
+    assert.equal(r.status, 3, r.out);
+    assert.match(r.out, /^gate: internal error: .*EISDIR/m, "the throw this fixture forces reached the main catch");
+    assert.doesNotMatch(r.out, /\n\s+at /, "no stack trace unless AID_GATE_DEBUG is set");
+    const dbg = runGate(["--resolve", "x"], root, { AID_GATE_DEBUG: "1" });
+    assert.equal(dbg.status, 3, dbg.out);
+    assert.match(dbg.out, /^gate: internal error: .*EISDIR/m);
+    assert.match(dbg.out, /\n\s+at /, "the stack with AID_GATE_DEBUG");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("T22 C4: DEVELOP resets the inner counters, FIX_CODE does not, and the gate writes current_step", () => {
+  const root = t22Root("gate-t22-c4-");
+  try {
+    assert.equal(rec(root, "DEVELOP").status, 0);
+    assert.equal(t22State(root).current_step, "CODE_REVIEW");
+    for (let i = 0; i < 3; i += 1) {
+      assert.equal(scored(root, "CODE_REVIEW", { overall: 6 }).status, 1);
+      assert.equal(t22State(root).current_step, "FIX_CODE");
+      assert.equal(rec(root, "FIX_CODE").status, 0);
+    }
+    assert.equal(t22State(root).iterations.code_review, 3, "FIX_CODE leaves the counter alone");
+    setIterations(root, { test_fix: 2, test_review: 2, ar_design: 2, visual_qa: 2 });
+    assert.equal(rec(root, "DEVELOP").status, 0);
+    const it = t22State(root).iterations;
+    assert.deepEqual([it.code_review, it.test_fix, it.test_review, it.ar_design], [0, 0, 0, 0]);
+    assert.equal(it.visual_qa, 2, "visual_qa is not an inner counter");
+    assert.equal(t22State(root).iterations_task_id, "t22");
+    assert.equal(scored(root, "CODE_REVIEW", { overall: 9.6 }).status, 0);
+    assert.equal(t22State(root).current_step, "AR_DESIGN");
+    // PHASE_GATE FAIL points a resuming agent back to DEVELOP, not to PHASE_GATE again
+    chainUpTo(root, "PHASE_GATE");
+    assert.equal(scored(root, "PHASE_GATE", { verdict: "FAIL" }).status, 1);
+    assert.equal(t22State(root).current_step, "DEVELOP");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("T22 C4: counters stamped with another task count as 0", () => {
+  const root = t22Root("gate-t22-c4b-", {
+    enforce: false,
+    state: { current_task_id: "t2", iterations_task_id: "t1", iterations: { code_review: 5 } },
+  });
+  try {
+    const r = scored(root, "CODE_REVIEW", { overall: 9.0 });
+    assert.equal(r.status, 1, `a leftover cap from t1 must not escalate t2 on round 1: ${r.out}`);
+    assert.equal(t22State(root).iterations.code_review, 1);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("T22 C4: PHASE_GATE PASS resets api_fix and e2e_fix", () => {
+  const root = t22Root("gate-t22-c4c-");
+  try {
+    chainUpTo(root, "PHASE_GATE");
+    setIterations(root, { api_fix: 2, e2e_fix: 1 });
+    assert.equal(scored(root, "PHASE_GATE", { verdict: "PASS" }).status, 0);
+    const it = t22State(root).iterations;
+    assert.deepEqual([it.api_fix, it.e2e_fix], [0, 0]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("T22 C5: VISUAL_QA verdict FAIL with a passing number is FIX, then ESCALATE at the cap", () => {
+  const cfg = { ...T22_CONFIG, thresholds: { ...T22_CONFIG.thresholds, visual_qa_pass: 7 } };
+  assert.equal(decide({ step: "VISUAL_QA", scores: { overall: 9.9, verdict: "FAIL" }, config: cfg, iterationsUsed: 0 }).result, "FIX");
+  assert.equal(decide({ step: "VISUAL_QA", scores: { overall: 9.9, verdict: "FAIL" }, config: cfg, iterationsUsed: 5 }).result, "ESCALATE");
+  assert.equal(decide({ step: "VISUAL_QA", scores: { overall: 9.9, verdict: "PASS" }, config: cfg }).result, "PASS");
+  const legacy = { ...cfg, enforce_order: undefined };
+  assert.equal(decide({ step: "VISUAL_QA", scores: { overall: 9.9, verdict: "FAIL" }, config: legacy }).result, "PASS",
+    "without enforce_order the old behaviour holds");
+});
+
+test("T22 C5: mergeReviews carries verdict FAIL when either reviewer says FAIL, and the dual CLI round is FIX", () => {
+  assert.equal(mergeReviews([{ overall: 9.9, verdict: "PASS" }, { overall: 9.9, verdict: "FAIL" }]).verdict, "FAIL");
+  assert.equal(mergeReviews([{ overall: 9.9, verdict: "PASS" }, { overall: 9.9, verdict: "PASS" }]).verdict, "PASS");
+  const root = t22Root("gate-t22-c5-");
+  try {
+    chainUpTo(root, "VISUAL_QA");
+    const r = runGate(["--step", "VISUAL_QA", "--scores", JSON.stringify({ overall: 9.9, verdict: "PASS" }),
+      "--scores-b", JSON.stringify({ overall: 9.9, verdict: "FAIL" })], root);
+    assert.equal(r.status, 1, r.out);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("T22 C6: --check-complete lists the missing steps; only a clean CERTIFICATION writes completed", () => {
+  const root = t22Root("gate-t22-c6-");
+  try {
+    chainUpTo(root, "AR_ACCEPTANCE");
+    const before = t22Bytes(root);
+    const c = check(root);
+    assert.equal(c.status, 1, c.out);
+    for (const s of ["AR_ACCEPTANCE", "API_TESTS", "E2E_TESTS", "CERTIFICATION"]) assert.match(c.out, new RegExp(s));
+    assert.doesNotMatch(c.out, /PHASE_GATE|brief/);
+    assert.equal(t22Bytes(root), before, "--check-complete is read-only");
+    const cert = rec(root, "CERTIFICATION", "PASS");
+    assert.equal(cert.status, 3, cert.out);
+    assert.equal(t22State(root).pipeline_status, "running");
+    for (const [name, run] of CHAIN.slice(8)) assert.equal(run(root).status, 0, name);
+    assert.equal(check(root).status, 0);
+    const s = t22State(root);
+    assert.equal(s.pipeline_status, "completed");
+    assert.equal(s.completed_by, "gate.mjs");
+    rmSync(join(root, ".aid/pipeline/t22/brief.md"));
+    const nb = check(root);
+    assert.equal(nb.status, 1);
+    assert.match(nb.out, /brief\.md missing/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("T22 C6: a new DEVELOP after CERTIFICATION clears the completed stamp (second task in one state.json)", () => {
+  const root = t22Root("gate-t22-c6c-");
+  try {
+    chainUpTo(root, null);
+    assert.equal(t22State(root).completed_by, "gate.mjs");
+    const s = t22State(root);
+    s.current_task_id = "t2";
+    writeFileSync(t22StatePath(root), JSON.stringify(s));
+    assert.equal(rec(root, "DEVELOP").status, 0);
+    const after = t22State(root);
+    assert.equal(after.pipeline_status, "running");
+    assert.equal(after.completed_by, undefined);
+    assert.equal(after.completed_at, undefined);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+for (const [step, counter] of [["API_TESTS", "api_fix"], ["E2E_TESTS", "e2e_fix"]]) {
+  test(`T22 C2: ${step} FAIL counts toward ${counter} and escalates at the cap`, () => {
+    const root = t22Root(`gate-t22-${counter}-`);
+    try {
+      chainUpTo(root, step);
+      assert.equal(rec(root, step, "FAIL").status, 1);
+      assert.equal(t22State(root).iterations[counter], 1);
+      assert.equal(rec(root, step, "FAIL").status, 1);
+      assert.equal(t22State(root).iterations[counter], 2);
+      const r = rec(root, step, "FAIL");
+      assert.equal(r.status, 2, r.out);
+      assert.equal(openEscalation(root)?.step, step);
+      const s = t22State(root);
+      assert.equal(s.pipeline_status, "escalated");
+      assert.equal(s.step_history.at(-1).result, "ESCALATE");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+}
+
+test("T22 C6: CERTIFICATION is refused while the brief is missing", () => {
+  const root = t22Root("gate-t22-c6b-", { brief: false });
+  try {
+    chainUpTo(root, "CERTIFICATION");
+    const r = rec(root, "CERTIFICATION", "PASS");
+    assert.equal(r.status, 3, r.out);
+    assert.match(r.out, /brief\.md missing/);
+    assert.notEqual(t22State(root).pipeline_status, "completed");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// ── T22 matrix: step x outcome cells the C1-C6 tests above leave uncovered. ──
+const CHAIN_RUN = Object.fromEntries(CHAIN);
+const FIX_STEPS = ["FIX_CODE", "FIX_TESTS", "FIX_VISUAL", "FIX_TEST_CODE", "FIX_API_TESTS", "FIX_E2E_TESTS"];
+const openEsc = (root) =>
+  writeFileSync(join(root, ".aid/pipeline/ESCALATION.json"), JSON.stringify({ status: "open", step: "X" }));
+const closeEsc = (root) => rmSync(join(root, ".aid/pipeline/ESCALATION.json"));
+const bytesOrNull = (root) => (existsSync(t22StatePath(root)) ? t22Bytes(root) : null);
+
+test("T22 matrix: a SKIPPED for a non-skippable step is refused with nothing written, at the point it is due", () => {
+  // WHY: only VISUAL_QA/E2E_TESTS may be skipped; a skip anywhere else would let the chain on without the work.
+  const skip = (step) => ["--record", step, "--result", "SKIPPED", "--reason", "r"];
+  const skips = Object.fromEntries(
+    ["DEVELOP", "CODE_REVIEW", "AR_DESIGN", "AR_FUNCTION", "TEST_REVIEW", "PHASE_GATE", "AR_ACCEPTANCE", "API_TESTS", "CERTIFICATION"]
+      .map((s) => [s, skip(s)]),
+  );
+  skips.E2E_TESTS = ["--record", "E2E_TESTS", "--result", "SKIPPED"]; // skippable, but never without a reason
+  const root = t22Root("gate-t22-mx-skip-");
+  try {
+    for (const [name, run] of CHAIN) {
+      if (skips[name]) {
+        const before = bytesOrNull(root);
+        const r = runGate(skips[name], root);
+        assert.equal(r.status, 3, `${name}: ${r.out}`);
+        assert.equal(bytesOrNull(root), before, `${name}: a refused skip writes nothing`);
+      }
+      assert.equal(run(root).status, 0, `${name} still runs normally after the refused skip`);
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("T22 matrix: out of order AR_FUNCTION, PHASE_GATE, AR_ACCEPTANCE, E2E_TESTS are refused naming the predecessor", () => {
+  // WHY: each is tried exactly one step early (predecessor not yet run), the smallest skip an agent can make.
+  const tryEarly = new Set(["AR_FUNCTION", "PHASE_GATE", "AR_ACCEPTANCE", "E2E_TESTS"]);
+  const root = t22Root("gate-t22-mx-order-");
+  try {
+    for (let i = 0; i < CHAIN.length; i += 1) {
+      const next = CHAIN[i + 1]?.[0];
+      if (tryEarly.has(next)) {
+        const before = t22Bytes(root);
+        const r = CHAIN_RUN[next](root);
+        assert.equal(r.status, 3, `${next}: ${r.out}`);
+        assert.match(r.out, new RegExp(`out of order: ${next} needs ${CHAIN[i][0]}`));
+        assert.equal(t22Bytes(root), before, `${next}: a refusal writes nothing`);
+      }
+      assert.equal(CHAIN[i][1](root).status, 0, CHAIN[i][0]);
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("T22 matrix: every ORDER step and every FIX_* is refused (exit 2, nothing written) while an escalation is open", () => {
+  // WHY: C3 must hold for each step, not only the ones C3's test tries; closing it proves the refusal was the escalation.
+  const root = t22Root("gate-t22-mx-esc-");
+  try {
+    for (const [name, run] of CHAIN) {
+      openEsc(root);
+      const before = bytesOrNull(root);
+      const r = run(root);
+      assert.equal(r.status, 2, `${name}: ${r.out}`);
+      assert.match(r.out, /ESCALATION OPEN/);
+      assert.equal(bytesOrNull(root), before, `${name}: nothing written`);
+      closeEsc(root);
+      assert.equal(run(root).status, 0, `${name} runs once the escalation is gone`);
+    }
+    for (const fix of FIX_STEPS) {
+      openEsc(root);
+      const before = t22Bytes(root);
+      const r = rec(root, fix);
+      assert.equal(r.status, 2, `${fix}: ${r.out}`);
+      assert.equal(t22Bytes(root), before, `${fix}: nothing written`);
+      closeEsc(root);
+      assert.equal(rec(root, fix).status, 0, `${fix} records once the escalation is gone`);
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// [step, counter at its cap, the failing run that escalates]
+const ESCALATE_AT = [
+  ["TDD", { test_fix: 2 }, (r) => rec(r, "TDD", "FAIL")],
+  ["VISUAL_QA", { visual_qa: 5 }, (r) => scored(r, "VISUAL_QA", { overall: 5, verdict: "FAIL" })],
+  ["TEST_REVIEW", { test_review: 5 }, (r) => scored(r, "TEST_REVIEW", { overall: 5 })],
+  ["PHASE_GATE", { phase_gate_reexamine: 5 }, (r) => scored(r, "PHASE_GATE", { verdict: "FAIL" })],
+  ["API_TESTS", { api_fix: 2 }, (r) => rec(r, "API_TESTS", "FAIL")],
+  ["E2E_TESTS", { e2e_fix: 2 }, (r) => rec(r, "E2E_TESTS", "FAIL")],
+];
+for (const [step, cap, escalate] of ESCALATE_AT) {
+  const nextName = CHAIN[CHAIN.findIndex(([n]) => n === step) + 1][0];
+  test(`T22 matrix: ${step} escalated at its cap: an accepting resolve lets ${nextName} run, a rejecting one does not`, () => {
+    // WHY: RESOLVED_ACCEPT is the only way past an exhausted step; a rejection must leave the ESCALATE row blocking.
+    for (const [how, accepted] of [["accept as tracked debt", true], ["raise it and re-run", false]]) {
+      const root = t22Root("gate-t22-mx-res-");
+      try {
+        chainUpTo(root, step);
+        setIterations(root, cap);
+        const e = escalate(root);
+        assert.equal(e.status, 2, `${step} at cap: ${e.out}`);
+        assert.equal(userResolves(root, how).status, 0);
+        const last = t22State(root).step_history.at(-1);
+        assert.equal(last.step, step);
+        // Owner decision 2026-11-23 (option A): a rejection records RESOLVED_RETRY (fresh rounds for the
+        // step), which does not satisfy the next step either - the assertion below still guards that.
+        assert.equal(last.result, accepted ? "RESOLVED_ACCEPT" : "RESOLVED_RETRY", how);
+        const n = CHAIN_RUN[nextName](root);
+        assert.equal(n.status, accepted ? 0 : 3, `${nextName} after "${how}": ${n.out}`);
+        if (!accepted) assert.match(n.out, new RegExp(`${nextName} needs ${step}`));
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    }
+  });
+}
+
+test("T22 matrix: E2E_TESTS PASS advances to CERTIFICATION, which then completes", () => {
+  // WHY: CHAIN only ever skips E2E_TESTS, so the real PASS path was never exercised.
+  const root = t22Root("gate-t22-mx-e2e-");
+  try {
+    chainUpTo(root, "E2E_TESTS");
+    assert.equal(rec(root, "E2E_TESTS", "PASS").status, 0);
+    assert.equal(t22State(root).current_step, "CERTIFICATION");
+    assert.equal(rec(root, "CERTIFICATION", "PASS").status, 0);
+    assert.equal(t22State(root).completed_by, "gate.mjs");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// [fix step, the step it returns to, the failing run that sends work to the fix]
+const FIX_PASS = [
+  ["FIX_TESTS", "TDD", (r) => rec(r, "TDD", "FAIL")],
+  ["FIX_TEST_CODE", "TEST_REVIEW", (r) => scored(r, "TEST_REVIEW", { overall: 5 })],
+  ["FIX_API_TESTS", "API_TESTS", (r) => rec(r, "API_TESTS", "FAIL")],
+  ["FIX_E2E_TESTS", "E2E_TESTS", (r) => rec(r, "E2E_TESTS", "FAIL")],
+];
+for (const [fix, key, fail] of FIX_PASS) {
+  test(`T22 matrix: ${key} FAIL -> ${fix} DONE points current_step back to ${key}, which then passes`, () => {
+    // WHY: the fix row is the loop's return edge; if it pointed elsewhere a resuming agent would leave the loop.
+    const root = t22Root("gate-t22-mx-fix-");
+    try {
+      chainUpTo(root, key);
+      assert.equal(fail(root).status, 1);
+      assert.equal(t22State(root).current_step, fix);
+      assert.equal(rec(root, fix).status, 0);
+      const s = t22State(root);
+      assert.equal(s.current_step, key);
+      assert.deepEqual([s.step_history.at(-1).step, s.step_history.at(-1).recorded_by], [fix, "gate.mjs"]);
+      // The CHAIN records E2E_TESTS as a reasoned SKIP; after a FAIL a skip is refused (review r8), so the
+      // fixed suite is re-run and passes.
+      const again = key === "E2E_TESTS" ? rec(root, "E2E_TESTS", "PASS") : CHAIN_RUN[key](root);
+      assert.equal(again.status, 0, `${key} passes after ${fix}`);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+}
+
+test("T22 matrix: without enforce_order, steps record out of order and past an open escalation, with no current_step", () => {
+  // WHY: old configs must keep pre-T22 behaviour: no order check, no C3 refusal, no current_step written.
+  const root = t22Root("gate-t22-mx-legacy-", { enforce: false });
+  try {
+    openEsc(root);
+    const steps = [
+      () => rec(root, "AR_ACCEPTANCE", "PASS"), () => rec(root, "API_TESTS", "PASS"), () => rec(root, "E2E_TESTS", "PASS"),
+      () => rec(root, "AR_FUNCTION", "DONE"), () => rec(root, "TDD", "PASS"), () => rec(root, "AR_DESIGN", "DONE"),
+      () => scored(root, "TEST_REVIEW", { overall: 9.6 }), () => rec(root, "FIX_CODE"), () => rec(root, "DEVELOP"),
+    ];
+    for (const run of steps) {
+      const r = run();
+      assert.equal(r.status, 0, r.out);
+    }
+    const s = t22State(root);
+    assert.equal(s.current_step, undefined);
+    assert.equal(s.step_history.length, steps.length);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("T22 matrix: without enforce_order, CERTIFICATION completes a full chain even with an escalation file present", () => {
+  // WHY: legacy skips C1/C3; C6 (the only writer of completed) still runs and must pass a complete chain.
+  const root = t22Root("gate-t22-mx-legacy-cert-", { enforce: false });
+  try {
+    chainUpTo(root, "CERTIFICATION");
+    openEsc(root);
+    assert.equal(rec(root, "CERTIFICATION", "PASS").status, 0);
+    const s = t22State(root);
+    assert.deepEqual([s.pipeline_status, s.completed_by, s.current_step], ["completed", "gate.mjs", undefined]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// ── T22 matrix probe fixes: each test below was red before its fix in gate.mjs. ──
+test("T22 probe: a re-review after CERTIFICATION re-opens the run and the later steps must run again", () => {
+  // WHY: stale PASS rows still counted, so a FIX left `completed` standing and a second
+  // CERTIFICATION was accepted without AR_DESIGN..E2E_TESTS re-running after the new review.
+  for (const overall of [8, 9.6]) {
+    const root = t22Root("gate-t22-reopen-");
+    try {
+      chainUpTo(root, null);
+      const rr = scored(root, "CODE_REVIEW", { overall });
+      assert.equal(rr.status, overall >= 9.5 ? 0 : 1, rr.out);
+      const s = t22State(root);
+      assert.equal(s.pipeline_status, "running", `overall ${overall}`);
+      assert.equal(s.completed_by, undefined);
+      const c = check(root);
+      assert.equal(c.status, 1, c.out);
+      assert.match(c.out, /AR_DESIGN/);
+      assert.equal(rec(root, "CERTIFICATION", "PASS").status, 3, `overall ${overall}`);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
+});
+
+test("T22 probe: after a PHASE_GATE FIX or an AR_ACCEPTANCE GAP the step needs a new DEVELOP", () => {
+  // WHY: the gate pointed current_step at DEVELOP but let the same step be re-scored at once.
+  const root = t22Root("gate-t22-pgdev-");
+  try {
+    chainUpTo(root, "PHASE_GATE");
+    assert.equal(scored(root, "PHASE_GATE", { verdict: "FAIL" }).status, 1);
+    const before = t22Bytes(root);
+    const r = scored(root, "PHASE_GATE", { verdict: "PASS" });
+    assert.equal(r.status, 3, r.out);
+    assert.match(r.out, /needs a new DEVELOP/);
+    assert.equal(t22Bytes(root), before, "refusal writes nothing");
+    chainUpTo(root, "AR_ACCEPTANCE");
+    assert.equal(rec(root, "AR_ACCEPTANCE", "GAP").status, 1);
+    assert.equal(t22State(root).step_history.at(-1).result, "GAP");
+    assert.equal(rec(root, "AR_ACCEPTANCE", "PASS").status, 3);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("T22 probe: --task, --session or --result followed by another flag is no value", () => {
+  // WHY: arg() returned the next argv, and PLAIN_NAME accepts "--session" and "--root" (runGate appends
+  // --root), so a missing value became the task id, the task folder or the session the run is bound to.
+  const root = t22Root("gate-t22-task-flag-");
+  try {
+    const before = t22Bytes(root);
+    const r = runGate(["--record", "DEVELOP", "--task", "--session", "s1"], root);
+    assert.equal(r.status, 3, r.out);
+    assert.match(r.out, /--task <id>/);
+    assert.equal(t22Bytes(root), before, "state.json unchanged");
+    assert.equal(existsSync(join(root, ".aid/pipeline/--session")), false, "no task folder named after a flag");
+    const res = runGate(["--record", "TDD", "--result", "--reason", "x"], root);
+    assert.equal(res.status, 3, res.out);
+    assert.match(res.out, /got undefined/, "the flag is not read as the result");
+    assert.equal(t22Bytes(root), before, "state.json unchanged");
+    // --session with no value is no session, not the session "--root"
+    assert.equal(runGate(["--record", "DEVELOP", "--task", "t9", "--session"], root).status, 0);
+    const st = t22State(root);
+    assert.equal(st.current_task_id, "t9");
+    assert.equal(st.session_id, undefined);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("T22 probe: --reason followed by another flag is no reason", () => {
+  // WHY: arg() returned the next argv, so `--reason --root X` stored "--root" and the skip passed.
+  const root = t22Root("gate-t22-reasonflag-");
+  try {
+    chainUpTo(root, "VISUAL_QA");
+    const before = t22Bytes(root);
+    const r = runGate(["--record", "VISUAL_QA", "--result", "SKIPPED", "--reason"], root);
+    assert.equal(r.status, 3, r.out);
+    assert.equal(t22Bytes(root), before);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("T22 probe: a non-boolean enforce_order is a config error, not enforcement off", () => {
+  // WHY: "true" (a string) silently disabled enforcement; PHASE_GATE then passed on an empty history.
+  const root = t22Root("gate-t22-enfstr-");
+  try {
+    writeFileSync(join(root, ".aid/pipeline/config.json"), JSON.stringify({ ...T22_CONFIG, enforce_order: "true" }));
+    const r = scored(root, "PHASE_GATE", { verdict: "PASS" });
+    assert.equal(r.status, 3, r.out);
+    assert.match(r.out, /enforce_order must be true or false/);
+    assert.equal(rec(root, "DEVELOP").status, 3);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("T22 probe: the refusal on an empty history names DEVELOP plainly", () => {
+  const root = t22Root("gate-t22-msg-");
+  try {
+    const r = scored(root, "CODE_REVIEW", { overall: 9.6 });
+    assert.equal(r.status, 3);
+    assert.match(r.out, /CODE_REVIEW needs a DEVELOP recorded for task t22 first/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("T22 C7: --check-complete --before API_TESTS ignores the later steps; DEVELOP missing exits 4", () => {
+  // WHY: the Stop hook blocks only on the steps a Phase 4 turn owns. API_TESTS..CERTIFICATION may run
+  // later, and a task with no DEVELOP has nothing to validate (a clarifying-question turn).
+  const root = t22Root("gate-t22-c7-");
+  const before = (r) => runGate(["--check-complete", "--before", "API_TESTS", "--if-enforced"], r);
+  try {
+    const none = before(root);
+    assert.equal(none.status, 4, none.out);
+    assert.match(none.out, /no DEVELOP recorded for task t22/);
+    chainUpTo(root, "TDD");
+    const mid = before(root);
+    assert.equal(mid.status, 1, mid.out);
+    assert.match(mid.out, /missing TDD, AR_FUNCTION/);
+    assert.doesNotMatch(mid.out, /API_TESTS|CERTIFICATION/);
+    chainUpTo(root, "API_TESTS");
+    assert.equal(before(root).status, 0);
+    assert.equal(check(root).status, 1, "the full check still wants API_TESTS..CERTIFICATION");
+    assert.equal(runGate(["--check-complete", "--before", "DEVELOP"], root).status, 3);
+    assert.equal(runGate(["--check-complete", "--before", "NOPE"], root).status, 3);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("T22 C7: --check-complete with no state.json reports that no DEVELOP is recorded (exit 4)", () => {
+  const root = t22Root("gate-t22-c7-nostate-");
+  try {
+    rmSync(join(root, ".aid/pipeline/state.json"), { force: true });
+    const r = runGate(["--check-complete", "--before", "API_TESTS", "--if-enforced"], root);
+    assert.equal(r.status, 4, r.out);
+    assert.match(r.out, /DEVELOP/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("T22 C7: --if-enforced passes a legacy project and refuses a non-boolean enforce_order", () => {
+  const legacy = t22Root("gate-t22-c7l-", { enforce: false });
+  const bad = t22Root("gate-t22-c7b-");
+  try {
+    const r = runGate(["--check-complete", "--before", "API_TESTS", "--if-enforced"], legacy);
+    assert.equal(r.status, 0, r.out);
+    assert.match(r.out, /enforce_order is off/);
+    writeFileSync(join(bad, ".aid/pipeline/config.json"), JSON.stringify({ ...T22_CONFIG, enforce_order: "true" }));
+    assert.equal(runGate(["--check-complete", "--if-enforced"], bad).status, 3);
+    writeFileSync(join(bad, ".aid/pipeline/config.json"), "{ not json");
+    assert.equal(runGate(["--check-complete", "--if-enforced"], bad).status, 3, "an unparsable config fails closed");
+  } finally {
+    rmSync(legacy, { recursive: true, force: true });
+    rmSync(bad, { recursive: true, force: true });
+  }
+});
+
+test("T22: a 'keep working' resolve gives the capped step a fresh set of rounds", () => {
+  // WHY: agents no longer reset counters by hand, so without this the next FAIL escalated at once
+  // and "keep working" bought zero rounds.
+  const root = t22Root("gate-t22-retry-");
+  try {
+    chainUpTo(root, "TDD");
+    assert.equal(rec(root, "TDD", "FAIL").status, 1);
+    assert.equal(rec(root, "TDD", "FAIL").status, 1);
+    assert.equal(rec(root, "TDD", "FAIL").status, 2, "cap 2 spent -> ESCALATE");
+    assert.equal(userResolves(root, "keep working: the fixture was wrong").status, 0);
+    const s = t22State(root);
+    assert.equal(s.iterations.test_fix, 0);
+    assert.equal(s.current_step, "TDD");
+    assert.equal(s.pipeline_status, "running");
+    assert.equal(s.step_history.at(-1).result, "RESOLVED_RETRY");
+    const again = rec(root, "TDD", "FAIL");
+    assert.equal(again.status, 1, again.out);
+    assert.equal(rec(root, "TDD", "PASS").status, 0);
+    assert.equal(rec(root, "AR_FUNCTION", "DONE").status, 0, "a retry row does not break the chain");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("T22: an 'abort' resolve stops the run (aborted), so the Stop hook no longer blocks on it", () => {
+  // WHY: an abort note used to count as 'keep working', which set the run back to running and left
+  // the user behind the Stop hook for up to 6 h with no documented way out.
+  const root = t22Root("gate-t22-abort-");
+  try {
+    chainUpTo(root, "TDD");
+    setIterations(root, { test_fix: 2 });
+    assert.equal(rec(root, "TDD", "FAIL").status, 2);
+    assert.equal(userResolves(root, "abort: requirements changed").status, 0);
+    const s = t22State(root);
+    assert.equal(s.pipeline_status, "aborted");
+    assert.equal(s.step_history.at(-1).result, "RESOLVED_ABORT");
+    assert.equal(s.iterations.test_fix, 2, "an abort is not a retry: no fresh rounds");
+    assert.equal(rec(root, "AR_FUNCTION", "DONE").status, 3, "an aborted step does not satisfy the next");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("T22 review r1: a new DEVELOP after an abort sets the run back to running", () => {
+  // WHY: 'aborted' stuck across tasks, so the Stop hook (which checks running runs) never checked again.
+  const root = t22Root("gate-t22-abort-dev-");
+  try {
+    chainUpTo(root, "TDD");
+    setIterations(root, { test_fix: 2 });
+    assert.equal(rec(root, "TDD", "FAIL").status, 2);
+    assert.equal(userResolves(root, "abort: rescoped").status, 0);
+    assert.equal(t22State(root).pipeline_status, "aborted");
+    assert.equal(rec(root, "DEVELOP").status, 0);
+    assert.equal(t22State(root).pipeline_status, "running");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("T22 review r1: an 'abort' note wins over the cost brake's passing-review accept", () => {
+  const root = t22Root("gate-t22-abort-cost-");
+  try {
+    writeFileSync(join(root, ".aid/pipeline/config.json"), JSON.stringify({ ...T22_CONFIG, cost_limits: { max_per_run_usd: T17_USD / 2 } }));
+    assert.equal(rec(root, "DEVELOP").status, 0);
+    assert.equal(runGate(["--step", "CODE_REVIEW", "--scores", JSON.stringify({ overall: 9.6 }), "--usage", T17_USAGE], root).status, 2);
+    assert.equal(userResolves(root, "abort: too expensive").status, 0);
+    const s = t22State(root);
+    assert.equal(s.step_history.at(-1).result, "RESOLVED_ABORT");
+    assert.equal(s.pipeline_status, "aborted");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("T22 review r1: a cost brake on a failing review, kept working, keeps its counter and runs again", () => {
+  // WHY: no row was written, so the status stayed 'escalated' and the Stop hook stopped checking.
+  const root = t22Root("gate-t22-cost-retry-");
+  try {
+    writeFileSync(join(root, ".aid/pipeline/config.json"), JSON.stringify({ ...T22_CONFIG, cost_limits: { max_per_run_usd: T17_USD / 2 } }));
+    assert.equal(rec(root, "DEVELOP").status, 0);
+    setIterations(root, { code_review: 2 });   // non-zero, so a wrongly-applied reset is visible
+    assert.equal(runGate(["--step", "CODE_REVIEW", "--scores", JSON.stringify({ overall: 6 }), "--usage", T17_USAGE], root).status, 2);
+    const before = t22State(root).iterations.code_review;
+    assert.ok(before > 0, `counter before the decision: ${before}`);
+    assert.equal(userResolves(root, "continue with a new budget").status, 0);
+    const s = t22State(root);
+    assert.equal(s.pipeline_status, "running");
+    assert.equal(s.step_history.at(-1).result, "RESOLVED_RETRY");
+    assert.equal(s.iterations.code_review, before, "a cost brake is not a cap: no fresh rounds");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("T22 review r1: a second decision on an already-closed escalation is refused", () => {
+  // WHY: a later 'accept' on a closed escalation added a RESOLVED_ACCEPT row and moved the chain on.
+  const root = t22Root("gate-t22-reresolve-");
+  try {
+    chainUpTo(root, "TDD");
+    setIterations(root, { test_fix: 2 });
+    assert.equal(rec(root, "TDD", "FAIL").status, 2);
+    assert.equal(userResolves(root, "keep working").status, 0);
+    const r = userResolves(root, "accept it after all");
+    assert.equal(r.status, 3, r.out);
+    assert.match(r.out, /nothing open/);
+    assert.notEqual(t22State(root).step_history.at(-1).result, "RESOLVED_ACCEPT");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("T22 review r1: 'keep working' on PHASE_GATE goes back through a new DEVELOP", () => {
+  // WHY: a retry let PHASE_GATE be re-scored at once, while its normal FIX path is a new DEVELOP.
+  const root = t22Root("gate-t22-pg-retry-");
+  try {
+    chainUpTo(root, "PHASE_GATE");
+    setIterations(root, { phase_gate_reexamine: 5 });
+    assert.equal(scored(root, "PHASE_GATE", { verdict: "FAIL" }).status, 2);
+    assert.equal(userResolves(root, "keep working").status, 0);
+    assert.equal(t22State(root).current_step, "DEVELOP");
+    const again = scored(root, "PHASE_GATE", { verdict: "PASS" });
+    assert.equal(again.status, 3, again.out);
+    assert.match(again.out, /needs a new DEVELOP/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("T22 review r2: a 'keep working' retry of a review needs its fix row before the re-review", () => {
+  // WHY: a capped review is below threshold; the retry let it be re-scored with no FIX_CODE row.
+  const root = t22Root("gate-t22-retry-fix-");
+  try {
+    assert.equal(rec(root, "DEVELOP").status, 0);
+    setIterations(root, { code_review: 5 });
+    assert.equal(scored(root, "CODE_REVIEW", { overall: 6 }).status, 2);
+    assert.equal(userResolves(root, "keep working").status, 0);
+    const r = scored(root, "CODE_REVIEW", { overall: 9.6 });
+    assert.equal(r.status, 3, r.out);
+    assert.match(r.out, /FIX_CODE/);
+    assert.match(r.out, /RESOLVED_RETRY/);
+    assert.equal(rec(root, "FIX_CODE").status, 0);
+    assert.equal(scored(root, "CODE_REVIEW", { overall: 9.6 }).status, 0);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("T22 review r2: a decision with an unreadable config is refused and the escalation stays open", () => {
+  const root = t22Root("gate-t22-res-badcfg-");
+  try {
+    chainUpTo(root, "TDD");
+    setIterations(root, { test_fix: 2 });
+    assert.equal(rec(root, "TDD", "FAIL").status, 2);
+    writeFileSync(join(root, ".aid/pipeline/config.json"), "{ not json");
+    const r = userResolves(root, "accept");
+    assert.equal(r.status, 3, r.out);
+    assert.equal(JSON.parse(readFileSync(join(root, ".aid/pipeline/ESCALATION.json"), "utf8")).status, "open");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("T22 review r3: AR_ACCEPTANCE GAPs count across DEVELOPs and escalate at max_acceptance_rounds", () => {
+  // WHY: iterations.ar_acceptance_rounds had no writer, so the documented termination bound on the
+  // GAP -> DEVELOP -> ... -> AR_ACCEPTANCE loop was decorative.
+  const root = t22Root("gate-t22-gapcap-");
+  try {
+    writeFileSync(join(root, ".aid/pipeline/config.json"),
+      JSON.stringify({ ...T22_CONFIG, autoresearch: { ar_acceptance: { max_acceptance_rounds: 2 } } }));
+    for (let round = 1; round <= 2; round += 1) {
+      chainUpTo(root, "AR_ACCEPTANCE");
+      const g = rec(root, "AR_ACCEPTANCE", "GAP");
+      assert.equal(g.status, 1, `round ${round}: ${g.out}`);
+      assert.equal(t22State(root).iterations.ar_acceptance_rounds, round, "a new DEVELOP keeps the count");
+    }
+    chainUpTo(root, "AR_ACCEPTANCE");
+    const e = rec(root, "AR_ACCEPTANCE", "GAP");
+    assert.equal(e.status, 2, e.out);
+    assert.match(e.out, /acceptance round\(s\)/);
+    assert.equal(JSON.parse(readFileSync(join(root, ".aid/pipeline/ESCALATION.json"), "utf8")).status, "open");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("T22 review r3: a corrupt ESCALATION.json can be closed by the user's decision", () => {
+  // WHY: a corrupt file counts as open, so every --record was refused and --resolve crashed (exit 1).
+  const root = t22Root("gate-t22-esc-corrupt-");
+  try {
+    assert.equal(rec(root, "DEVELOP").status, 0);
+    writeFileSync(join(root, ".aid/pipeline/ESCALATION.json"), "{ not json");
+    assert.equal(scored(root, "CODE_REVIEW", { overall: 9.6 }).status, 2, "a corrupt file counts as open");
+    const r = userResolves(root, "the file was corrupt, carry on");
+    assert.equal(r.status, 0, r.out);
+    assert.equal(scored(root, "CODE_REVIEW", { overall: 9.6 }).status, 0);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("T22 review r4: an aborted run refuses every step but a new DEVELOP, and cannot be certified", () => {
+  // WHY: abort only set a status; the agent could keep recording up to CERTIFICATION, which turned
+  // "aborted" into "completed", while the Stop hook skipped the aborted run.
+  const root = t22Root("gate-t22-abort-enforced-");
+  try {
+    chainUpTo(root, "TDD");
+    setIterations(root, { test_fix: 2 });
+    assert.equal(rec(root, "TDD", "FAIL").status, 2);
+    assert.equal(userResolves(root, "abort: requirements changed").status, 0);
+    const before = t22Bytes(root);
+    for (const r of [rec(root, "TDD", "PASS"), scored(root, "CODE_REVIEW", { overall: 9.6 }), rec(root, "CERTIFICATION", "PASS")]) {
+      assert.equal(r.status, 3, r.out);
+      assert.match(r.out, /aborted/);
+    }
+    assert.equal(t22Bytes(root), before, "a refusal writes nothing");
+    assert.equal(rec(root, "DEVELOP").status, 0, "a new DEVELOP starts a new run");
+    assert.equal(t22State(root).pipeline_status, "running");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("T22 review r4: closing a corrupt escalation also clears a stuck 'escalated' status", () => {
+  const root = t22Root("gate-t22-esc-corrupt-unstick-");
+  try {
+    chainUpTo(root, "TDD");
+    setIterations(root, { test_fix: 2 });
+    assert.equal(rec(root, "TDD", "FAIL").status, 2);
+    assert.equal(t22State(root).pipeline_status, "escalated");
+    writeFileSync(join(root, ".aid/pipeline/ESCALATION.json"), "{ not json");
+    assert.equal(userResolves(root, "file was corrupt").status, 0);
+    assert.equal(t22State(root).pipeline_status, "running");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("T22 review r5: classifyResolve — abort wins, accept continues, anything else retries", () => {
+  assert.equal(classifyResolve("abort: stop", {}).result, "RESOLVED_ABORT");
+  assert.equal(classifyResolve("abort: too costly", { cost_brake: true, braked_result: "PASS" }).result, "RESOLVED_ABORT");
+  assert.equal(classifyResolve("accepted as debt", {}).result, "RESOLVED_ACCEPT");
+  assert.equal(classifyResolve("new budget", { cost_brake: true, braked_result: "PASS" }).result, "RESOLVED_ACCEPT");
+  assert.equal(classifyResolve("acceptance criteria unmet", {}).result, "RESOLVED_RETRY");
+  const keep = classifyResolve("new budget", { cost_brake: true, braked_result: "FIX" });
+  assert.deepEqual([keep.result, keep.keep_counter], ["RESOLVED_RETRY", true]);
+});
+
+test("T22 review r5: repeating the same decision after a failed file close adds no second row", () => {
+  const root = t22Root("gate-t22-res-dup-");
+  try {
+    chainUpTo(root, "TDD");
+    setIterations(root, { test_fix: 2 });
+    assert.equal(rec(root, "TDD", "FAIL").status, 2);
+    const escPath = join(root, ".aid/pipeline/ESCALATION.json");
+    const open = readFileSync(escPath, "utf8");
+    assert.equal(userResolves(root, "keep working").status, 0);
+    const rows = t22State(root).step_history.length;
+    writeFileSync(escPath, open);   // as if the close had failed: the row is written, the file still open
+    assert.equal(userResolves(root, "keep working").status, 0);
+    assert.equal(t22State(root).step_history.length, rows, "no duplicate RESOLVED_RETRY row");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("T22 review r5: a task id that is not a plain name never becomes a brief path", () => {
+  const root = t22Root("gate-t22-taskid-", { state: { current_task_id: "..", pipeline_status: "running" }, brief: false });
+  try {
+    writeFileSync(join(root, ".aid/brief.md"), "# not a task brief\n");   // what ".." would resolve to
+    assert.equal(rec(root, "DEVELOP").status, 0);
+    const r = runGate(["--check-complete"], root);
+    assert.equal(r.status, 1, r.out);
+    assert.match(r.out, /brief\.md missing/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("T22 review r5: an internal error exits 3, never 1 (which callers read as FIX / steps missing)", () => {
+  const root = t22Root("gate-t22-crash-");
+  try {
+    mkdirSync(join(root, ".aid/pipeline/ESCALATION.json"));   // a directory: reading and writing it throw
+    const r = userResolves(root, "anything");
+    assert.equal(r.status, 3, r.out);
+    assert.match(r.out, /internal error/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("T22 review r6: --record DEVELOP --task starts a second task: new id, session, fresh counters", () => {
+  // WHY: the prompts said state.json is created once and never hand-edited, but nothing else set
+  // current_task_id/session_id, so a second task ran under the first task's id and session.
+  const root = t22Root("gate-t22-task2-");
+  try {
+    chainUpTo(root, null);
+    assert.equal(t22State(root).pipeline_status, "completed");
+    setIterations(root, { visual_qa: 3, phase_gate_reexamine: 2 });
+    const r = runGate(["--record", "DEVELOP", "--task", "t23", "--session", "sess-2"], root);
+    assert.equal(r.status, 0, r.out);
+    const s = t22State(root);
+    assert.deepEqual([s.current_task_id, s.session_id, s.pipeline_status], ["t23", "sess-2", "running"]);
+    assert.equal(s.iterations.visual_qa ?? 0, 0, "another task starts from zero counters");
+    assert.equal(s.iterations_task_id, "t23");
+    assert.equal(s.step_history.at(-1).task_id, "t23", "the DEVELOP row belongs to the new task");
+    const c = runGate(["--check-complete"], root);
+    assert.match(c.out, /brief\.md missing \(\.aid\/pipeline\/t23\/brief\.md\)/, "CERTIFICATION would check the new brief");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("T22 review r6: --task is a plain name and goes only with --record DEVELOP", () => {
+  const root = t22Root("gate-t22-task-bad-");
+  try {
+    assert.equal(runGate(["--record", "DEVELOP", "--task", "../x"], root).status, 3);
+    assert.equal(runGate(["--record", "AR_DESIGN", "--result", "DONE", "--task", "t9"], root).status, 3);
+    assert.equal(runGate(["--record", "DEVELOP", "--task", "t9", "--session", "a b/../c"], root).status, 3);
+    // a keyword must be a whole word: "stop-gap" and "accept-ish" are notes, not decisions
+    assert.equal(classifyResolve("stop-gap: lowered threshold", {}).result, "RESOLVED_RETRY");
+    assert.equal(classifyResolve("accept-ish, keep going", {}).result, "RESOLVED_RETRY");
+    assert.equal(classifyResolve("stop: wrong direction", {}).result, "RESOLVED_ABORT");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("T22 review r6: a note starting with 'stop' ends the run; the decision texts name the keywords", () => {
+  assert.equal(classifyResolve("stop here", { cost_brake: true, braked_result: "PASS" }).result, "RESOLVED_ABORT");
+  const root = t22Root("gate-t22-keywords-");
+  try {
+    chainUpTo(root, "TDD");
+    setIterations(root, { test_fix: 2 });
+    assert.equal(rec(root, "TDD", "FAIL").status, 2);
+    const how = JSON.parse(readFileSync(join(root, ".aid/pipeline/ESCALATION.json"), "utf8")).how_to_resolve;
+    assert.match(how, /"accept"/);
+    assert.match(how, /"abort" or "stop"/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("T22 review r8: a failed E2E_TESTS or VISUAL_QA cannot be skipped afterwards", () => {
+  // WHY: "nothing is skipped" — FAIL then SKIPPED bypassed e2e_fix's cap and CERTIFICATION completed.
+  const root = t22Root("gate-t22-skip-after-fail-");
+  try {
+    chainUpTo(root, "E2E_TESTS");
+    assert.equal(rec(root, "E2E_TESTS", "FAIL").status, 1);
+    const before = t22Bytes(root);
+    const r = rec(root, "E2E_TESTS", "SKIPPED", "--reason", "flaky");
+    assert.equal(r.status, 3, r.out);
+    assert.match(r.out, /not skipped/);
+    assert.equal(t22Bytes(root), before, "nothing written");
+    assert.equal(rec(root, "CERTIFICATION", "PASS").status, 3);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+  const vq = t22Root("gate-t22-skip-after-fix-");
+  try {
+    chainUpTo(vq, "VISUAL_QA");
+    assert.equal(scored(vq, "VISUAL_QA", { overall: 3, verdict: "FAIL" }).status, 1);
+    assert.equal(rec(vq, "FIX_VISUAL").status, 0);
+    assert.equal(rec(vq, "VISUAL_QA", "SKIPPED", "--reason", "no UI after all").status, 3);
+  } finally {
+    rmSync(vq, { recursive: true, force: true });
+  }
+});
+
+test("T22 review r8: --brief-check never overwrites an open escalation", () => {
+  const root = t22Root("gate-t22-briefcheck-esc-");
+  try {
+    chainUpTo(root, "TDD");
+    setIterations(root, { test_fix: 2 });
+    assert.equal(rec(root, "TDD", "FAIL").status, 2);
+    const esc = join(root, ".aid/pipeline/ESCALATION.json");
+    const open = readFileSync(esc, "utf8");
+    const draft = join(root, "brief.draft.md");
+    writeFileSync(draft, "---\nsurfaces:\n  - name: a\n    path: a\n  - name: b\n    path: b\n  - name: c\n    path: c\n---\n");
+    const r = runGate(["--brief-check", draft], root);
+    assert.equal(r.status, 2, r.out);
+    assert.equal(readFileSync(esc, "utf8"), open, "the open escalation is untouched");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("T22 review r10: a cost brake on a failing review says that 'accept' would skip past it", () => {
+  const root = t22Root("gate-t22-cost-accept-text-");
+  try {
+    writeFileSync(join(root, ".aid/pipeline/config.json"), JSON.stringify({ ...T22_CONFIG, cost_limits: { max_per_run_usd: T17_USD / 2 } }));
+    assert.equal(rec(root, "DEVELOP").status, 0);
+    assert.equal(runGate(["--step", "CODE_REVIEW", "--scores", JSON.stringify({ overall: 6 }), "--usage", T17_USAGE], root).status, 2);
+    const how = JSON.parse(readFileSync(join(root, ".aid/pipeline/ESCALATION.json"), "utf8")).how_to_resolve;
+    assert.match(how, /"accept"/);
+    assert.match(how, /skip/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("T22 review r11: starting another task over an unfinished one warns with the old task's missing steps", () => {
+  const root = t22Root("gate-t22-task-switch-");
+  try {
+    chainUpTo(root, "TDD");
+    const r = runGate(["--record", "DEVELOP", "--task", "t23"], root);
+    assert.equal(r.status, 0, r.out);
+    assert.match(r.out, /WARNING: task t22 is left unfinished \(missing TDD, AR_FUNCTION/);
+    const quiet = runGate(["--record", "DEVELOP", "--task", "t23"], root);
+    assert.doesNotMatch(quiet.out, /WARNING/, "the same task again is not a switch");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("T22 AR_FUNCTION: a new task started without --session drops the old session, so the Stop hook checks it", () => {
+  // WHY: the old task's session_id stayed, the Stop hook of the session doing the new task read the
+  // run as "another session's" and skipped the step-order check: stopping after DEVELOP was allowed.
+  const root = t22Root("gate-t22-task-nosess-");
+  try {
+    chainUpTo(root, null);
+    assert.equal(runGate(["--record", "DEVELOP", "--task", "t22", "--session", "sess-A"], root).status, 0);
+    assert.equal(t22State(root).session_id, "sess-A");
+    assert.equal(runGate(["--record", "DEVELOP", "--task", "t23"], root).status, 0);
+    assert.equal(t22State(root).session_id, undefined, "the previous task's session is not kept");
+    assert.equal(runGate(["--record", "DEVELOP", "--task", "t23", "--session", "sess-B"], root).status, 0);
+    assert.equal(rec(root, "DEVELOP").status, 0);
+    assert.equal(t22State(root).session_id, "sess-B", "a plain DEVELOP round (no --task) keeps the session");
+    assert.equal(runGate(["--record", "DEVELOP", "--task", "t23"], root).status, 0);
+    assert.equal(t22State(root).session_id, undefined,
+      "the same task resumed without --session (a new session) drops the old id, so the hook checks it");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("T22 AR_FUNCTION: a dual VISUAL_QA reviewer with verdict FAIL and no number still vetoes", () => {
+  // WHY: mergeReviews dropped a reviewer without a numeric overall, so its FAIL verdict was lost and
+  // the other reviewer's passing number decided the round.
+  assert.equal(mergeReviews([{ overall: 9.2, verdict: "PASS" }, { verdict: "FAIL" }]).verdict, "FAIL");
+  assert.equal(mergeReviews([{ overall: 9.2, verdict: "PASS" }, {}]).verdict, "PASS");
+  const root = t22Root("gate-t22-c5-nonum-");
+  try {
+    chainUpTo(root, "VISUAL_QA");
+    const r = runGate(["--step", "VISUAL_QA", "--scores", JSON.stringify({ overall: 9.2, verdict: "PASS" }),
+      "--scores-b", JSON.stringify({ verdict: "FAIL", issues: ["button does nothing"] })], root);
+    assert.equal(r.status, 1, r.out);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("T22 review r1: --should-spawn-dual ignores a counter left by another task", () => {
+  const root = t22Root("gate-t22-dual-task-", { state: { current_task_id: "t22", pipeline_status: "running",
+    iterations: { code_review: 3 }, iterations_task_id: "older-task" } });
+  try {
+    const r = runGate(["--should-spawn-dual", "--step", "CODE_REVIEW"], root);
+    assert.match(r.out, /round 1 -> DUAL/, "round 1 of this task spawns two reviewers");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("T22: a halted autoresearch run records ESCALATE (with a reason), never DONE", () => {
+  // WHY: AR_DESIGN/AR_FUNCTION could only record DONE, so a run that halted (restore failed, rubric
+  // tampered) was recorded as done and let TDD run; AR_ACCEPTANCE at its round cap had no honest result.
+  const root = t22Root("gate-t22-ar-esc-");
+  try {
+    chainUpTo(root, "AR_DESIGN");
+    assert.equal(rec(root, "AR_DESIGN", "ESCALATE").status, 3, "ESCALATE needs --reason");
+    const r = rec(root, "AR_DESIGN", "ESCALATE", "--reason", "restore-failed");
+    assert.equal(r.status, 2, r.out);
+    assert.equal(JSON.parse(readFileSync(join(root, ".aid/pipeline/ESCALATION.json"), "utf8")).status, "open");
+    assert.equal(rec(root, "TDD", "PASS").status, 2, "nothing is recorded while it is open");
+    assert.equal(userResolves(root, "accept: the restore was checked by hand").status, 0);
+    assert.equal(rec(root, "TDD", "PASS").status, 0);
+    assert.equal(rec(root, "AR_FUNCTION", "ESCALATE", "--reason", "restore-failed").status, 2,
+      "AR_FUNCTION halts the same way");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("T22: a stray FIX_CODE after CERTIFICATION re-opens the run (the stamp no longer describes it)", () => {
+  const root = t22Root("gate-t22-stray-fix-");
+  try {
+    chainUpTo(root, null);
+    assert.equal(t22State(root).completed_by, "gate.mjs");
+    assert.equal(rec(root, "FIX_CODE").status, 0);
+    const s = t22State(root);
+    assert.deepEqual([s.pipeline_status, s.completed_by], ["running", undefined]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("T22: an ERROR row after CERTIFICATION leaves the run certified (a mistyped call is not an event)", () => {
+  // WHY: the order window ignores ERROR rows, but the status rule did not: one `--scores '{}'` on a finished
+  // run set it back to running and dropped the completion stamp, with the chain itself unchanged.
+  const root = t22Root("gate-t22-error-row-");
+  try {
+    chainUpTo(root, null);
+    const before = t22State(root);
+    const r = scored(root, "CODE_REVIEW", {});
+    assert.equal(r.status, 3, r.out);
+    const s = t22State(root);
+    assert.equal(s.step_history.at(-1).result, "ERROR", "the bad call is still on record");
+    assert.deepEqual([s.pipeline_status, s.completed_by], ["completed", "gate.mjs"]);
+    assert.deepEqual([s.completed_at, s.current_step], [before.completed_at, before.current_step], "stamp and step kept");
+    assert.equal(runGate(["--check-complete", "--before", "CERTIFICATION"], root).status, 0, "chain still complete");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("T22: an ERROR row in mid-run moves neither the status nor the step", () => {
+  // WHY: the ERROR-row guard covers every status rule, not only the certified one: a mistyped call while a
+  // run is escalated by hand (no ESCALATION.json) must not set it back to running. The status half is the
+  // red-on-revert check; current_step is pinned as a non-regression check (nextStep ignores ERROR anyway).
+  const root = t22Root("gate-t22-error-row-mid-");
+  try {
+    chainUpTo(root, "TDD");
+    const s0 = t22State(root);
+    s0.pipeline_status = "escalated";
+    writeFileSync(t22StatePath(root), JSON.stringify(s0));
+    assert.equal(scored(root, "CODE_REVIEW", {}).status, 3);
+    const s = t22State(root);
+    assert.equal(s.step_history.at(-1).result, "ERROR", "the bad call is still on record");
+    assert.deepEqual([s.pipeline_status, s.current_step], ["escalated", s0.current_step]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("T22: AR_ACCEPTANCE at its round cap records ESCALATE and the run is escalated", () => {
+  const acc = t22Root("gate-t22-ar-acc-");
+  try {
+    chainUpTo(acc, "AR_ACCEPTANCE");
+    assert.equal(rec(acc, "AR_ACCEPTANCE", "ESCALATE", "--reason", "round cap reached").status, 2);
+    assert.equal(t22State(acc).pipeline_status, "escalated");
+  } finally {
+    rmSync(acc, { recursive: true, force: true });
+  }
+});
+
+test("T22: --record VISUAL_QA --result PASS is refused (a visual pass must be scored through --step)", () => {
+  const root = t22Root("gate-t22-vqa-record-");
+  try {
+    chainUpTo(root, "VISUAL_QA");
+    const before = readFileSync(join(root, ".aid/pipeline/state.json"), "utf8");
+    assert.equal(rec(root, "VISUAL_QA", "PASS").status, 3);
+    assert.equal(readFileSync(join(root, ".aid/pipeline/state.json"), "utf8"), before, "nothing is written");
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

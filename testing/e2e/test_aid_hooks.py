@@ -1758,7 +1758,7 @@ def test_t7_6_manifest_version_license_and_layout():
     """WHY (A-44): non-SPDX license string, and a root brace indented 4 spaces."""
     raw = open(PLUGIN_JSON, 'rb').read().decode('utf-8').replace('\r\n', '\n')
     data = json.loads(raw)
-    assert data['version'] == '3.1.1'
+    assert data['version'] == '3.1.2'
     assert data['license'] == 'LicenseRef-AID-Community-License-1.0'
     assert raw == json.dumps(data, indent=2, ensure_ascii=False) + '\n'
 

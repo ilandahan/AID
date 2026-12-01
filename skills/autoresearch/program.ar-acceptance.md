@@ -164,7 +164,8 @@ DONE when **all** of:
 - `blockers` is empty (no NOT_MET required criteria, no MISALIGNED intents), **AND**
 - `why_alignment >= {{KPI_TARGET}}`.
 
-If DONE → append a DONE round summary to `{{RECORD_FILE}}`, print the one-line
+If DONE → append a DONE round summary to `{{RECORD_FILE}}`, run
+`gate.mjs --record AR_ACCEPTANCE --result PASS`, print the one-line
 status, and **exit to Phase 5**. Stop the loop.
 
 ### 3. Gap → re-enter DEVELOP (only if NOT done and `R < {{MAX_ACCEPTANCE_ROUNDS}}`)
@@ -172,7 +173,10 @@ status, and **exit to Phase 5**. Stop the loop.
   acceptance criterion and every `MISALIGNED` / `PARTIALLY_ALIGNED` intent,
   each phrased as a specific change to make. Reference the `[AV-XXX]` ids (or the
   `qa/{{TASK_ID}}.yaml` criterion ids in fallback mode) so the work is traceable.
-- **Re-enter `DEVELOP` for ONLY those gap items.** Do NOT re-implement anything
+- Run `gate.mjs --record AR_ACCEPTANCE --result GAP`. The gate then refuses
+  API_TESTS and a re-run of AR_ACCEPTANCE until a new DEVELOP is recorded.
+- **Re-enter `DEVELOP` for ONLY those gap items** (record it with
+  `gate.mjs --record DEVELOP`). Do NOT re-implement anything
   already MET. The pipeline then re-runs the inner sequence on the new changes:
   `CODE_REVIEW → AR_DESIGN → TDD → AR_FUNCTION → VISUAL_QA → TEST_REVIEW →
   PHASE_GATE`. Those inner passes carry their own caps and gates.
@@ -191,6 +195,9 @@ If `R == {{MAX_ACCEPTANCE_ROUNDS}}` and the DONE check still fails:
   the `MISALIGNED` intents, and a short recommendation for each. Let the human
   decide (accept-with-known-gaps, extend rounds, or rescope).
 - Append a "round R: ESCALATED" summary row to `{{RECORD_FILE}}`.
+- Record it: `gate.mjs --record AR_ACCEPTANCE --result ESCALATE --reason "round cap reached with open blockers"`.
+  The gate opens `ESCALATION.json`; the user's decision closes it (a note starting with "accept"
+  continues to API_TESTS).
 
 ---
 
@@ -260,12 +267,14 @@ rule the parser anchors on `iter` (first) and `status snapshot utc` (last three)
   and any re-development here ultimately routes through inner passes whose last disk
   write may be a revert/restore `cp` (which sets the source mtime to NOW). THEREFORE,
   on stop AR-3 must FIRST ensure the editable set is restored to the best-kept
-  version, THEN write `state.json` **UNCONDITIONALLY as its FINAL action** — after
+  version, THEN run its `gate.mjs --record AR_ACCEPTANCE --result PASS|GAP|ESCALATE` (DONE -> PASS, gap ->
+  GAP, round cap -> ESCALATE with `--reason`; the gate writes `state.json`; never hand-write it) **UNCONDITIONALLY as its FINAL action** — after
   the last source mutation of ANY kind (kept edit, revert/restore `cp`, or crash
   restore), and after DONE or ESCALATE — so the Stop hook's freshness check stays
   correct. AR-3 itself takes no file snapshots (it re-enters DEVELOP; the inner passes own the
-  restore/rubric checks per `autoresearch/SKILL.md`'s loop spine), but AR-3's OWN `state.json`
-  write follows the same spine contract: after writing, verify exit status + re-read/parse +
+  restore/rubric checks per `autoresearch/SKILL.md`'s loop spine), but AR-3's OWN gate call
+  follows the same spine contract: afterwards, verify the exit status (0 PASS, 1 GAP, 2 ESCALATE
+  are recorded; 3 = refused, nothing written) + re-read/parse +
   mtime ≥ newest source, and on failure HALT loudly with status `state-write-failed` rather than
   relying on the downstream Stop gate's generic re-run message.
 

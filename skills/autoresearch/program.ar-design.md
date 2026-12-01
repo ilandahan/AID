@@ -226,17 +226,19 @@ On stop, in this exact order:
 1. **FIRST restore** the editable set to the best-kept version (`cp` from the snapshot of
    the kept state if the last on-disk write was a revert/restore or a crash). This is itself
    a source mutation that bumps the source mtime to NOW.
-2. **THEN write `{{WORKSPACE}}/.aid/pipeline/state.json` UNCONDITIONALLY as the FINAL
-   action** — after the last source mutation of ANY kind (kept edit, revert/restore `cp`, or
-   crash restore). Record final per-KPI scores into `step_history` and update the step's
-   completion. Because a rollback `cp` sets the source mtime to NOW and the plateau stop can
+2. **THEN run `gate.mjs --record AR_DESIGN --result DONE` UNCONDITIONALLY as the FINAL
+   action** (`--result ESCALATE --reason "<status>"` instead of DONE when the pass HALTed:
+   `restore-failed` or `rubric-tampered`; the gate opens an escalation for the user) — after the last source mutation of ANY kind (kept edit, revert/restore `cp`, or
+   crash restore). The gate writes the `step_history` row and
+   `{{WORKSPACE}}/.aid/pipeline/state.json`; never hand-write them. Final per-KPI scores go in
+   `{{RECORD_FILE}}` and the stop summary. Because a rollback `cp` sets the source mtime to NOW and the plateau stop can
    fire right after a run of reverts, state.json MUST be the last thing written so its mtime
    ≥ newest source mtime; otherwise the dev-pipeline-gate Stop hook re-blocks. Then hand off
    to TDD.
 3. **Safety contract — follow `autoresearch/SKILL.md`'s loop spine; this file does NOT restate
    it in full.** Restore with `cp -p` and check the exit status of EVERY restore (`test -r` the
    target before any baseline fallback; on any failure HALT with status `restore-failed`). After
-   writing `state.json`, verify exit status + re-read/parse + mtime ≥ newest source (on failure
+   the gate runs, verify its exit status (3 = refused, nothing written) + re-read/parse + mtime ≥ newest source (on failure
    HALT with status `state-write-failed`). And re-verify the rubric fingerprint before each
    official score (HALT `rubric-tampered` on mismatch). The ordering note above is necessary but
    NOT the whole contract — the SKILL.md loop spine is authoritative for these checks.
