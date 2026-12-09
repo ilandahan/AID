@@ -10,10 +10,15 @@ import { mkdtempSync, mkdirSync, writeFileSync, rmSync, existsSync, readFileSync
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { classifyResolve, decide, openEscalation, recordDecision, hasCriticalSecurity, checkBriefScope, mergeReviews, unionFindings, capFromFindings, collectFindings, shouldSpawnDual, mostRecentScore } from "./gate.mjs";
 
 const GATE_MJS = fileURLToPath(new URL("./gate.mjs", import.meta.url));
+// The write-failure tests inject the failure with chmod 0o444, which root ignores, so they skip as root.
+// They are not lost in CI: .github/workflows/ci.yml runs `node --test` on ubuntu-latest as the non-root
+// runner user, and on Windows getuid is undefined, so both run them. Only a root container would skip,
+// and node reports each skip with this reason. ponytail: injecting the failure without file modes is 3.1.4.
+const ROOT_SKIP = { skip: process.getuid?.() === 0 ? "root ignores a read-only file mode" : false };
 // gate.mjs appends every scored --step to <home>/.claude/loop-events.jsonl, which the dashboard reads:
 // every spawned gate gets a throwaway home so a test run never writes into the machine's real file.
 const TEST_HOME = mkdtempSync(join(tmpdir(), "gate-home-"));
@@ -560,11 +565,14 @@ test("mostRecentScore: no matching entry returns undefined, never a phantom scor
 
 // ── --should-spawn-dual CLI: corrupt input and malformed usage exit 3, never a silent decision ──
 
+// One env for every gate runner: a throwaway HOME, and GIT_CEILING_DIRECTORIES so a tmpdir inside some outer
+// git repo cannot move a test's ledger there.
+const gateEnv = (extra = {}) => ({ ...process.env, HOME: TEST_HOME, USERPROFILE: TEST_HOME, GIT_CEILING_DIRECTORIES: tmpdir(), ...extra });
+
 function runGate(args, root, envOverrides = {}) {
   try {
-    // GIT_CEILING_DIRECTORIES: a tmpdir inside some outer git repo must not move a test's ledger there.
     const out = execFileSync(process.execPath, [GATE_MJS, ...args, "--root", root],
-      { encoding: "utf8", env: { ...process.env, HOME: TEST_HOME, USERPROFILE: TEST_HOME, GIT_CEILING_DIRECTORIES: tmpdir(), ...envOverrides } });
+      { encoding: "utf8", env: gateEnv(envOverrides) });
     return { status: 0, out };
   } catch (err) {
     return { status: err.status, out: (err.stdout ?? "") + (err.stderr ?? "") };
@@ -1212,7 +1220,7 @@ test("T22: a flag older than T22 still reads a value that starts with -- (a bad 
       try {
         rootOut = execFileSync(process.execPath, [GATE_MJS, "--check-escalation", "--root", "--x"],
           { cwd: root, encoding: "utf8",
-            env: { ...process.env, HOME: TEST_HOME, USERPROFILE: TEST_HOME, GIT_CEILING_DIRECTORIES: tmpdir() } });
+            env: gateEnv() });
       } catch (err) {
         rootStatus = err.status;
         rootOut = (err.stdout ?? "") + (err.stderr ?? "");
@@ -1554,7 +1562,7 @@ test("T22 AR_FUNCTION: an accepted cost-braked PHASE_GATE PASS resets api_fix/e2
 });
 
 test("T22 AR_FUNCTION: enforced --step whose state.json write fails exits 3, never a pass",
-  { skip: process.getuid?.() === 0 ? "root ignores a read-only file mode" : false }, () => {
+  ROOT_SKIP, () => {
   // WHY: --step printed a warning and still exited 0 (PASS) with no row written; --record already exits 3.
   const root = t22Root("gate-t22-step-nowrite-");
   const sp = join(root, ".aid/pipeline/state.json");
@@ -1735,8 +1743,8 @@ test("T22 C5: VISUAL_QA verdict FAIL with a passing number is FIX, then ESCALATE
 });
 
 test("T22 C5: mergeReviews carries verdict FAIL when either reviewer says FAIL, and the dual CLI round is FIX", () => {
-  assert.equal(mergeReviews([{ overall: 9.9, verdict: "PASS" }, { overall: 9.9, verdict: "FAIL" }]).verdict, "FAIL");
-  assert.equal(mergeReviews([{ overall: 9.9, verdict: "PASS" }, { overall: 9.9, verdict: "PASS" }]).verdict, "PASS");
+  assert.equal(mergeReviews([{ overall: 9.9, verdict: "PASS" }, { overall: 9.9, verdict: "FAIL" }], { carryVerdict: true }).verdict, "FAIL");
+  assert.equal(mergeReviews([{ overall: 9.9, verdict: "PASS" }, { overall: 9.9, verdict: "PASS" }], { carryVerdict: true }).verdict, "PASS");
   const root = t22Root("gate-t22-c5-");
   try {
     chainUpTo(root, "VISUAL_QA");
@@ -2621,8 +2629,8 @@ test("T22 AR_FUNCTION: a new task started without --session drops the old sessio
 test("T22 AR_FUNCTION: a dual VISUAL_QA reviewer with verdict FAIL and no number still vetoes", () => {
   // WHY: mergeReviews dropped a reviewer without a numeric overall, so its FAIL verdict was lost and
   // the other reviewer's passing number decided the round.
-  assert.equal(mergeReviews([{ overall: 9.2, verdict: "PASS" }, { verdict: "FAIL" }]).verdict, "FAIL");
-  assert.equal(mergeReviews([{ overall: 9.2, verdict: "PASS" }, {}]).verdict, "PASS");
+  assert.equal(mergeReviews([{ overall: 9.2, verdict: "PASS" }, { verdict: "FAIL" }], { carryVerdict: true }).verdict, "FAIL");
+  assert.equal(mergeReviews([{ overall: 9.2, verdict: "PASS" }, {}], { carryVerdict: true }).verdict, "PASS");
   const root = t22Root("gate-t22-c5-nonum-");
   try {
     chainUpTo(root, "VISUAL_QA");
@@ -2736,5 +2744,727 @@ test("T22: --record VISUAL_QA --result PASS is refused (a visual pass must be sc
     assert.equal(readFileSync(join(root, ".aid/pipeline/state.json"), "utf8"), before, "nothing is written");
   } finally {
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// ── 3.1.3 (t313a): the T22 follow-ups ──
+
+const withRoot = (prefix, opts, fn) => {
+  const root = t22Root(prefix, opts);
+  try { return fn(root); } finally {
+    try { chmodSync(t22StatePath(root), 0o644); } catch { /* no state file */ }
+    rmSync(root, { recursive: true, force: true });
+  }
+};
+// runGate drops stderr on exit 0; a warning on a successful run needs both streams.
+const runGateBoth = (args, root) => {
+  const r = spawnSync(process.execPath, [GATE_MJS, ...args, "--root", root],
+    { encoding: "utf8", env: gateEnv() });
+  return { status: r.status, out: (r.stdout ?? "") + (r.stderr ?? "") + (r.error ? String(r.error) : "") };
+};
+const THREE_SURFACES = brief(["surfaces:", SURFACE("a", "a/"), SURFACE("b", "b/"), SURFACE("c", "c/")].join("\n"));
+// --brief-check needs thresholds.max_surfaces (config.default.json ships 2); T22_CONFIG has no such key.
+const withSurfaceCap = (root, enforce = true) => writeFileSync(join(root, ".aid/pipeline/config.json"), JSON.stringify(
+  { ...T22_CONFIG, enforce_order: enforce ? true : undefined, thresholds: { ...T22_CONFIG.thresholds, max_surfaces: 2 } }));
+
+test("3.1.3 U3: SELF_REVIEW and DESIGN_REVIEW have no fail branch, so --result FAIL is refused and nothing is written", () => {
+  // WHY: both steps accepted FAIL and exited 0, so a failed review was recorded as a success exit.
+  for (const enforce of [true, false]) {
+    withRoot("gate-313-u3-", { enforce }, (root) => {
+      assert.equal(rec(root, "DEVELOP").status, 0);
+      for (const step of ["SELF_REVIEW", "DESIGN_REVIEW"]) {
+        const before = t22Bytes(root);
+        const refused = rec(root, step, "FAIL");
+        assert.equal(refused.status, 3, `${step} enforce=${enforce}`);
+        // Positive marker: exit 3 comes from the result refusal (it names the accepted results), not another exit-3 path.
+        assert.match(refused.out, /--result PASS\|DONE\b/, `${step}: ${refused.out}`);
+        assert.equal(t22Bytes(root), before, `${step} FAIL wrote nothing`);
+        assert.equal(rec(root, step, "DONE").status, 0, `${step} DONE still records`);
+        const afterDone = t22Bytes(root);
+        assert.notEqual(afterDone, before, `${step} DONE row was written`);
+        assert.equal(rec(root, step, "PASS").status, 0, `${step} PASS still records`);
+        assert.notEqual(t22Bytes(root), afterDone, `${step} PASS row was written`);
+      }
+    });
+  }
+});
+
+test("3.1.3 U5: with enforce_order, spend over the brake opens the escalation even when state.json cannot be written",
+  ROOT_SKIP, () => {
+  // WHY: a failed state write exited 3 before the cost brake ran, so an unwritable state.json let every
+  // later review be charged with no escalation ever opened.
+  withRoot("gate-313-u5-", {}, (root) => {
+    writeFileSync(join(root, ".aid/pipeline/config.json"), JSON.stringify({ ...T22_CONFIG, cost_limits: { max_per_run_usd: T17_USD / 2 } }));
+    assert.equal(rec(root, "DEVELOP").status, 0);
+    chmodSync(t22StatePath(root), 0o444);
+    const run = () => runGate(["--step", "CODE_REVIEW", "--scores", JSON.stringify({ overall: 9.6 }), "--usage", T17_USAGE], root);
+    const r = run();
+    assert.equal(r.status, 2, r.out);
+    assert.match(r.out, /could not write state\.json/, "precondition: the state write really failed");
+    const e = JSON.parse(readFileSync(join(root, ".aid/pipeline/ESCALATION.json"), "utf8"));
+    assert.deepEqual([e.status, e.cost_brake], ["open", true]);
+    // Lift both other causes of exit 2/3 (read-only state, spend over the brake): only the escalation is left.
+    chmodSync(t22StatePath(root), 0o644);
+    writeFileSync(join(root, ".aid/pipeline/config.json"), JSON.stringify(T22_CONFIG));
+    assert.equal(run().status, 2, "the next call is stopped by the open escalation");
+  });
+});
+
+test("3.1.3 U5: without enforce_order a lost state write keeps the review's decision (pre-T22 exit, not 3)",
+  ROOT_SKIP, () => {
+  // WHY: U5 moved the lost-row exit 3; it must stay enforce_order-only, or every legacy project with an
+  // unwritable state.json would get ERROR instead of its PASS / FIX.
+  for (const [overall, want] of [[9.8, 0], [7, 1]]) {
+    withRoot("gate-313-u5-legacy-", { enforce: false }, (root) => {
+      chmodSync(t22StatePath(root), 0o444);
+      const r = runGateBoth(["--step", "CODE_REVIEW", "--scores", JSON.stringify({ overall })], root);
+      assert.match(r.out, /could not write state\.json/, "precondition: the state write really failed");
+      assert.equal(r.status, want, r.out);
+    });
+  }
+});
+
+test("3.1.3 U2: a row outside the chain leaves a certified run certified; a mid-run brief abort still aborts", () => {
+  // WHY: a BRIEF_SCOPE escalation (accept or abort) or a DESIGN_REVIEW for the NEXT task re-opened or aborted
+  // the previous, already certified run. A brief abort while a run is going must still stop it.
+  for (const act of ["accept: one slice", "abort: split it", "design-review", "self-review"]) {
+    withRoot("gate-313-u2-", {}, (root) => {
+      withSurfaceCap(root);
+      chainUpTo(root, null);
+      const was = t22State(root);
+      if (act === "design-review") {
+        assert.equal(rec(root, "DESIGN_REVIEW", "DONE").status, 0);
+      } else if (act === "self-review") {
+        assert.equal(rec(root, "SELF_REVIEW", "PASS").status, 0);
+      } else {
+        const draft = join(root, "draft.md");
+        writeFileSync(draft, THREE_SURFACES);
+        assert.equal(runGate(["--brief-check", draft], root).status, 2);
+        // Until the user decides, the run stays certified on paper but the open ESCALATION.json holds it:
+        // the next step is refused (the status is not what blocks, the file is).
+        assert.equal(t22State(root).pipeline_status, "completed", `${act}: status kept while open`);
+        const held = t22Bytes(root);
+        assert.equal(runGate(["--record", "DEVELOP", "--task", "t24"], root).status, 2, `${act}: open escalation refuses the next step (T22 C3)`);
+        assert.equal(t22Bytes(root), held, `${act}: the refused step wrote nothing`);
+        assert.equal(userResolves(root, act).status, 0);
+      }
+      const s = t22State(root);
+      assert.deepEqual([s.pipeline_status, s.completed_by], ["completed", "gate.mjs"], act);
+      assert.deepEqual([s.current_step, s.completed_at], [was.current_step, was.completed_at], `${act}: the run did not move`);
+      const want = act === "design-review" ? "DESIGN_REVIEW" : act === "self-review" ? "SELF_REVIEW" : "BRIEF_SCOPE";
+      // A brief escalation writes two rows (the --brief-check ESCALATE row, then the --resolve decision row);
+      // a DESIGN_REVIEW or SELF_REVIEW writes one. Every new row is the out-of-chain step, none a chain step.
+      const added = want === "BRIEF_SCOPE" ? 2 : 1;
+      assert.equal(s.step_history.length, was.step_history.length + added, `${act}: exactly ${added} row(s) recorded`);
+      assert.deepEqual(s.step_history.slice(-added).map((h) => h.step), Array(added).fill(want), act);
+    });
+  }
+  // An escalated (not completed) run still moves on an out-of-chain row: the status arm of the predicate. This is the
+  // unchanged pre-3.1.3 behaviour, not a new rule; the test only guards that narrowing the predicate kept it.
+  withRoot("gate-313-u2-escalated-", {}, (root) => {
+    chainUpTo(root, "AR_DESIGN");
+    const s = t22State(root); s.pipeline_status = "escalated"; writeFileSync(t22StatePath(root), JSON.stringify(s));
+    assert.equal(rec(root, "DESIGN_REVIEW", "DONE").status, 0);
+    const after = t22State(root);
+    assert.deepEqual([after.pipeline_status, after.current_step], ["running", s.current_step], "the row un-sticks the escalated run and keeps its next step");
+  });
+  withRoot("gate-313-u2-mid-", {}, (root) => {
+    withSurfaceCap(root);
+    chainUpTo(root, "AR_DESIGN");
+    const draft = join(root, "draft.md");
+    writeFileSync(draft, THREE_SURFACES);
+    assert.equal(runGate(["--brief-check", draft], root).status, 2);
+    assert.equal(userResolves(root, "abort: split it").status, 0);
+    assert.equal(t22State(root).pipeline_status, "aborted");
+    assert.equal(rec(root, "AR_DESIGN", "DONE").status, 3, "the aborted run takes no more steps");
+  });
+});
+
+test("3.1.3 U4: a dual review passes only when both reviewers pass; legacy merges as before T22", async (t) => {
+  // WHY: the merged verdict was `a.verdict ?? b.verdict`, so one reviewer's PASS passed a dual PHASE_GATE
+  // the other reviewer gave no verdict for; and the carried verdict changed legacy PHASE_GATE decisions.
+  // One subtest per table, so a regression reports every table it breaks, not only the first.
+  const dual = (root, a, b) => runGate(["--step", "PHASE_GATE", "--scores", JSON.stringify(a), "--scores-b", JSON.stringify(b)], root);
+  await t.test("enforced dual PHASE_GATE table", () => {
+    const enforced = [
+      [{ overall: 9, verdict: "PASS" }, { overall: 9, verdict: "PASS" }, 0],
+      [{ overall: 9, verdict: "PASS" }, { overall: 9 }, 1],
+      [{ overall: 9.8, verdict: "PASS" }, { verdict: "FAIL" }, 1],
+      [{ verdict: "FAIL" }, { overall: 9.8, verdict: "PASS" }, 1],
+      // A dead second reviewer ({}) is absent = same as omitting --scores-b (mergeReviews VERDICT note);
+      // dual-required enforcement is 3.1.4 D1.
+      [{ overall: 9, verdict: "PASS" }, {}, 0],
+      // "No" and "yes" in every spelling decide() reads as a pass/fail (passed, can_proceed), not only verdict.
+      [{ overall: 9.8, verdict: "PASS" }, { can_proceed: false }, 1],
+      [{ overall: 9.8, verdict: "PASS" }, { passed: false }, 1],
+      [{ overall: 9, verdict: "PASS" }, { overall: 9, can_proceed: true }, 0],
+      // Mirror: the veto must win over every PASS spelling on the scored side too.
+      [{ overall: 9.8, can_proceed: true }, { verdict: "FAIL" }, 1],
+      [{ overall: 9.8, passed: true }, { passed: false }, 1],
+      [{ overall: 9.8, can_proceed: true }, { overall: 9.8, passed: false }, 1],
+      // PHASE_GATE needs no number: verdict-only reviews merge by the same rule, or a dual gate could never pass.
+      [{ verdict: "PASS" }, { verdict: "PASS" }, 0],
+      [{ verdict: "PASS" }, { can_proceed: true }, 0],
+      [{ verdict: "PASS" }, { verdict: "FAIL" }, 1],
+      [{ can_proceed: true }, { passed: false }, 1],
+      [{ verdict: "PASS" }, {}, 0],
+      // A reviewer that gave a number is present and must say PASS itself, whichever side carries the verdict:
+      // the same rule as [{overall:9, verdict:PASS}, {overall:9}] above. Only a reviewer with neither is absent.
+      [{ overall: 9 }, { verdict: "PASS" }, 1],
+      // A malformed number is still an answer: that reviewer is present and silent, never absent.
+      [{ verdict: "PASS" }, { overall: "9" }, 1],
+      [{ overall: 9, verdict: "PASS" }, { overall: null }, 1],
+      [{ overall: 9, verdict: "PASS" }, { overall: "9", verdict: "FAIL" }, 1],
+      // WHY: an unreadable number beside an explicit PASS is an answer, not silence;
+      // both reviewers said PASS, so the dual gate passes (DESIGN.md U4 amendments). Both orderings, and the verdict-only path.
+      [{ overall: 9, verdict: "PASS" }, { overall: "9", verdict: "PASS" }, 0],
+      [{ overall: "9", verdict: "PASS" }, { overall: 9, verdict: "PASS" }, 0],
+      [{ verdict: "PASS" }, { overall: "9", verdict: "PASS" }, 0],
+      // The silent reviewer removes the survivor's PASS in every spelling decide() reads, not only `verdict`.
+      [{ overall: 9, can_proceed: true }, { overall: null }, 1],
+      [{ overall: 9, passed: true }, { overall: "9" }, 1],
+      // Both sides of the dual rule: the FIRST reviewer must say PASS too, not only the second.
+      [{ overall: 9 }, { overall: 9, verdict: "PASS" }, 1],
+      // Two reviewers that said nothing carry nothing: no PASS out of zero answers.
+      [{}, {}, 1],
+      // A JSON null second review is absent (solo merge), not a crash.
+      [{ overall: 9.6, verdict: "PASS" }, null, 0],
+    ];
+    for (const [a, b, want] of enforced) {
+      withRoot("gate-313-u4-", {}, (root) => {
+        chainUpTo(root, "PHASE_GATE");
+        assert.equal(dual(root, a, b).status, want, `enforced ${JSON.stringify([a, b])}`);
+      });
+    }
+  });
+  await t.test("dual VISUAL_QA: either reviewer's no vetoes", () => {
+    // VISUAL_QA is the step whose veto reads the merged verdict, so it is where a dual "no" in any spelling
+    // must show as FIX (on PHASE_GATE a merged FAIL and a missing verdict both exit 1 and cannot tell).
+    for (const no of [{ passed: false }, { can_proceed: false }, { verdict: "FAIL" }]) {
+      // Either side's "no" vetoes: the first reviewer's as well as the second's.
+      for (const noFirst of [false, true]) {
+        withRoot("gate-313-u4-vqa-", {}, (root) => {
+          chainUpTo(root, "VISUAL_QA");
+          const [a, b] = [{ overall: 9.9, verdict: "PASS" }, { overall: 9.9, ...no }];
+          const r = runGate(["--step", "VISUAL_QA", "--scores", JSON.stringify(noFirst ? b : a),
+            "--scores-b", JSON.stringify(noFirst ? a : b)], root);
+          assert.equal(r.status, 1, `dual VISUAL_QA ${JSON.stringify(no)} first=${noFirst}: ${r.out}`);
+        });
+      }
+    }
+  });
+  await t.test("mergeReviews and decide units", () => {
+    // Solo merge with a number-less FAIL: the returned scores must not say yes and no at once. mergeReviews
+    // is exported and its object reaches step_history, so every pass spelling is cleared, not just verdict.
+    const soloVeto = mergeReviews([{ overall: 9.8, can_proceed: true, passed: true }, { verdict: "FAIL" }], { carryVerdict: true });
+    assert.deepEqual([soloVeto.verdict, soloVeto.passed, soloVeto.can_proceed], ["FAIL", false, false]);
+    // Two verdict-only reviews decided the merge, so the record says two reviewers, not 0 (step_history and the log line).
+    const verdictOnly = mergeReviews([{ verdict: "PASS" }, { verdict: "PASS" }], { carryVerdict: true });
+    assert.deepEqual([verdictOnly.verdict, verdictOnly.reviewers_used], ["PASS", 2]);
+    assert.equal(mergeReviews([{ verdict: "PASS" }, {}], { carryVerdict: true }).reviewers_used, 1, "a silent reviewer is not counted");
+    // WHY: an unreadable second number removes the survivor's pass spellings as keys,
+    // not as undefined values; an in-process reader that checks `"verdict" in merged` must not see a cleared key.
+    const silentSolo = mergeReviews([{ overall: 9, verdict: "PASS", passed: true, can_proceed: true }, { overall: "9" }], { carryVerdict: true });
+    assert.deepEqual(["verdict", "passed", "can_proceed"].filter((k) => k in silentSolo), [], "no pass key left behind");
+    // Legacy merge carries no verdict, solo or dual (pre-T22).
+    assert.equal(mergeReviews([{ overall: 9, verdict: "PASS" }, { overall: 9, verdict: "FAIL" }], { carryVerdict: false }).verdict, undefined);
+    assert.equal(mergeReviews([{ overall: 9, verdict: "PASS" }, { verdict: "FAIL" }], { carryVerdict: false }).verdict, "PASS", "solo keeps the survivor's own verdict");
+    // An importer that omits the option gets the legacy merge, not the enforce_order one.
+    assert.equal(mergeReviews([{ overall: 9, verdict: "PASS" }, { verdict: "FAIL" }]).verdict, "PASS", "default is the legacy merge");
+    // What the merge writes to step_history must say what decided: a verdict-only FAIL is a FAIL
+    // in every spelling; legacy counts no reviewers when it carries nothing; each note names its own rule.
+    const vFail = mergeReviews([{ verdict: "FAIL" }, { verdict: "PASS" }], { carryVerdict: true });
+    assert.deepEqual([vFail.verdict, vFail.passed, vFail.can_proceed], ["FAIL", false, false]);
+    assert.equal(mergeReviews([{ verdict: "PASS" }, { verdict: "PASS" }]).reviewers_used, 0, "legacy carries nothing, so no reviewer decided");
+    assert.match(verdictOnly.merge_note, /merged by verdict only: PASS/);
+    assert.match(mergeReviews([{ overall: "9" }, {}], { carryVerdict: true }).merge_note, /ERROR/, "no reviewer answered PASS or FAIL: an error, not a silent number");
+    // The decision fields first (they cannot pass vacuously on a reworded note), then the note's wording.
+    const pinned = (m) => [m.verdict, m.passed, m.can_proceed, m.reviewers_used];
+    const vetoBadNum = mergeReviews([{ overall: 9, verdict: "PASS" }, { overall: "9", verdict: "FAIL" }], { carryVerdict: true });
+    assert.deepEqual(pinned(vetoBadNum), ["FAIL", false, false, 1], "the unreadable-number reviewer's FAIL vetoes");
+    assert.doesNotMatch(vetoBadNum.merge_note, /cannot read/, "a FAIL veto is not blamed on the unreadable number");
+    // The case above has no silent reviewer (its unreadable-number reviewer said FAIL); keep the rule pinned
+    // where it applies: the scored reviewer vetoes and the other is silent, and the note names the veto, not the number.
+    const vetoSilent = mergeReviews([{ overall: 9, verdict: "FAIL" }, { overall: "9" }], { carryVerdict: true });
+    assert.deepEqual(pinned(vetoSilent), ["FAIL", false, false, 1], "the scored reviewer's FAIL vetoes beside a silent number");
+    assert.doesNotMatch(vetoSilent.merge_note, /cannot read/, "a veto beside a silent number is not blamed on the number");
+    const plainSolo = mergeReviews([{ overall: 9 }, null], { carryVerdict: true });
+    assert.deepEqual(pinned(plainSolo), [undefined, undefined, undefined, 1], "a plain solo merge carries no verdict it was not given");
+    assert.doesNotMatch(plainSolo.merge_note, /cannot read/, "a plain solo merge has no unreadable number");
+    // The verdict veto is VISUAL_QA's only: a CODE_REVIEW reviewer's `verdict` means something else (T22 C5).
+    assert.equal(decide({ step: "CODE_REVIEW", scores: { overall: 9.8, verdict: "FAIL" }, config: { ...CONFIG, enforce_order: true }, iterationsUsed: 0 }).result, "PASS");
+  });
+  await t.test("solo VISUAL_QA", () => {
+    // Solo VISUAL_QA reads the same one yes/no reader: the decision must not depend on whether a
+    // second reviewer ran. Legacy keeps T22 C5's "enforce_order only".
+    const solo = [
+      [{ overall: 9.9, passed: false }, true, 1],
+      [{ overall: 9.9, can_proceed: false }, true, 1],
+      [{ overall: 9.9, verdict: "PASS" }, true, 0],
+      [{ overall: 9.9, passed: false }, false, 0],
+    ];
+    for (const [s, enforce, want] of solo) {
+      withRoot("gate-313-u4-vqa-solo-", { enforce }, (root) => {
+        if (enforce) chainUpTo(root, "VISUAL_QA");
+        const r = runGate(["--step", "VISUAL_QA", "--scores", JSON.stringify(s)], root);
+        assert.equal(r.status, want, `solo VISUAL_QA enforce=${enforce} ${JSON.stringify(s)}: ${r.out}`);
+      });
+    }
+  });
+  await t.test("legacy dual table", () => {
+    // Legacy: the decisions pre-T22 gave (no verdict is carried through the merge).
+    const legacy = [
+      [{ overall: 9, verdict: "PASS" }, { overall: 9 }, 1],
+      [{ overall: 9.8, verdict: "PASS" }, { verdict: "FAIL" }, 0],
+      [{ verdict: "FAIL" }, { overall: 9.8, verdict: "PASS" }, 0], // the same pair reversed: order does not matter
+      [{ overall: 9.8, verdict: "PASS" }, { overall: 9.8, verdict: "FAIL" }, 1], // both numbered: a dual merge, no verdict carried
+      // Pre-T22 quirk kept on purpose (owner-acknowledged): legacy carries no verdict, so PASS+PASS is FIX.
+      [{ overall: 9, verdict: "PASS" }, { overall: 9, verdict: "PASS" }, 1],
+      [{ verdict: "PASS" }, { verdict: "PASS" }, 1],
+      // "Present and silent" is the enforce_order rule only: legacy keeps the survivor's own PASS, as pre-3.1.3.
+      [{ verdict: "PASS", overall: 9 }, { overall: "9" }, 0],
+    ];
+    for (const [a, b, want] of legacy) {
+      withRoot("gate-313-u4-legacy-", { enforce: false }, (root) => {
+        assert.equal(dual(root, a, b).status, want, `legacy ${JSON.stringify([a, b])}`);
+      });
+    }
+  });
+  await t.test("notices and merge lines", () => {
+    // The legacy dual PHASE_GATE that can never pass says why (an agent would otherwise loop on a bare exit 1);
+    // enforced dual PHASE_GATE, which can pass, prints no such notice.
+    withRoot("gate-313-u4-legacy-notice-", { enforce: false }, (root) => {
+      const r = runGateBoth(["--step", "PHASE_GATE", "--scores", JSON.stringify({ verdict: "PASS" }), "--scores-b", JSON.stringify({ verdict: "PASS" })], root);
+      assert.equal(r.status, 1, r.out);
+      assert.match(r.out, /dual PHASE_GATE.*one reviewer/, r.out);
+    });
+    // Not on a passing gate, and not on a failing one either: enforced dual PHASE_GATE can pass, so the notice is false there.
+    for (const [b, want] of [[{ verdict: "PASS" }, "PASS"], [{ verdict: "FAIL" }, "FIX"]]) {
+      withRoot("gate-313-u4-enforced-notice-", {}, (root) => {
+        chainUpTo(root, "PHASE_GATE");
+        const r = runGateBoth(["--step", "PHASE_GATE", "--scores", JSON.stringify({ verdict: "PASS" }), "--scores-b", JSON.stringify(b)], root);
+        assert.equal(r.status, want === "PASS" ? 0 : 1, r.out);
+        assert.match(r.out, new RegExp(`PHASE_GATE → ${want}`), r.out); // positive marker: the run printed its decision, so the next check is not vacuous
+        assert.doesNotMatch(r.out, /one reviewer/, r.out);
+      });
+    }
+    // A legacy dual scored step is not a PHASE_GATE: no PHASE_GATE notice, and the merge line shows the spread.
+    withRoot("gate-313-u4-legacy-cr-", { enforce: false }, (root) => {
+      const r = runGateBoth(["--step", "CODE_REVIEW", "--scores", JSON.stringify({ overall: 9.6 }), "--scores-b", JSON.stringify({ overall: 9.4 })], root);
+      assert.equal(r.status, 0, r.out);
+      assert.match(r.out, /merged 2 reviewer\(s\), spread 0\.2/, r.out);
+      assert.doesNotMatch(r.out, /dual PHASE_GATE/, r.out);
+    });
+    // The merge line must name the rule that decided, never contradict the decision: an unreadable second number is
+    // what removed the PASS (not "used as-is", not "ERROR" on a FIX), and a legacy lone PASS is not told it cannot pass.
+    const notes = [
+      [{}, { overall: 9, verdict: "PASS" }, { overall: null }, 1, /cannot read/, /used as-is/],
+      [{}, { verdict: "PASS" }, { overall: "9" }, 1, /cannot read/, /ERROR/],
+      [{ enforce: false }, { overall: 9, verdict: "PASS" }, {}, 0, /PHASE_GATE → PASS/, /cannot pass/],
+    ];
+    for (const [opts, a, b, want, says, never] of notes) {
+      withRoot("gate-313-u4-note-", opts, (root) => {
+        if (opts.enforce !== false) chainUpTo(root, "PHASE_GATE");
+        const r = runGateBoth(["--step", "PHASE_GATE", "--scores", JSON.stringify(a), "--scores-b", JSON.stringify(b)], root);
+        assert.equal(r.status, want, r.out);
+        assert.match(r.out, says, r.out);
+        assert.doesNotMatch(r.out, never, r.out);
+      });
+    }
+    // A scored step still needs a number: verdict-only dual reviews there are ERROR, whatever the verdicts say.
+    withRoot("gate-313-u4-scored-", {}, (root) => {
+      chainUpTo(root, "CODE_REVIEW");
+      const r = runGate(["--step", "CODE_REVIEW", "--scores", JSON.stringify({ verdict: "PASS" }), "--scores-b", JSON.stringify({ verdict: "PASS" })], root);
+      assert.equal(r.status, 3, r.out);
+    });
+  });
+});
+
+test("3.1.3 R12: a single PHASE_GATE review that says both yes and no fails under enforce_order, as a dual one does", () => {
+  // WHY: the solo branch read only the "yes" spellings, so {can_proceed:true, verdict:"FAIL"} passed PHASE_GATE
+  // while the same review beside a dead second reviewer was FIX: the gate failed open on a contradiction.
+  const mixed = { can_proceed: true, verdict: "FAIL" };
+  withRoot("gate-313-r12-", {}, (root) => {
+    chainUpTo(root, "PHASE_GATE");
+    const r = runGate(["--step", "PHASE_GATE", "--scores", JSON.stringify(mixed)], root);
+    assert.equal(r.status, 1, `enforced solo: ${r.out}`);
+  });
+  withRoot("gate-313-r12-dual-", {}, (root) => {
+    chainUpTo(root, "PHASE_GATE");
+    const r = runGate(["--step", "PHASE_GATE", "--scores", JSON.stringify(mixed), "--scores-b", "{}"], root);
+    assert.equal(r.status, 1, `enforced with a dead second reviewer decides as solo: ${r.out}`);
+  });
+  const enforcedConfig = { ...CONFIG, enforce_order: true };
+  const cap = enforcedConfig.max_iterations.phase_gate_reexamine;
+  assert.equal(decide({ step: "PHASE_GATE", scores: mixed, config: enforcedConfig, iterationsUsed: cap }).result, "ESCALATE",
+    "at the re-examine cap the contradiction escalates instead of passing");
+  // Legacy (no enforce_order) keeps the pass-only reading it had before 3.1.3.
+  withRoot("gate-313-r12-legacy-", { enforce: false }, (root) => {
+    const r = runGate(["--step", "PHASE_GATE", "--scores", JSON.stringify(mixed)], root);
+    assert.equal(r.status, 0, `legacy solo: ${r.out}`);
+  });
+});
+
+test("3.1.3 U1: a resumed task gets its own round counters back; a new task starts at 0", () => {
+  // WHY: counters were one slot per project, so starting task B and returning to task A reset A's
+  // outer caps (phase_gate_reexamine, ar_acceptance_rounds, visual_qa) and A could loop past them.
+  for (const enforce of [true, false]) {
+    withRoot("gate-313-u1-", { enforce }, (root) => {
+      assert.equal(rec(root, "DEVELOP").status, 0);
+      setIterations(root, { phase_gate_reexamine: 2 });
+      assert.equal(runGate(["--record", "DEVELOP", "--task", "t23"], root).status, 0);
+      assert.equal(t22State(root).iterations.phase_gate_reexamine ?? 0, 0, "the new task starts at 0");
+      assert.equal(runGate(["--record", "DEVELOP", "--task", "t22"], root).status, 0);
+      if (enforce) for (const [name, run] of CHAIN.slice(1, 7)) assert.equal(run(root).status, 0, name);
+      const r = scored(root, "PHASE_GATE", { verdict: "FAIL" });
+      assert.equal(r.status, 1, r.out);
+      assert.equal(t22State(root).iterations.phase_gate_reexamine, 3, `enforce=${enforce}: 2 restored + this FAIL`);
+    });
+  }
+});
+
+test("3.1.3 U1: a task named only as task_id keeps its counters when started by the same id", () => {
+  // WHY: identity is taskOf (current_task_id, else task_id); restarting the SAME task must not reset its caps.
+  withRoot("gate-313-u1-taskid-keep-", { state: { task_id: "t22", pipeline_status: "running", iterations: { phase_gate_reexamine: 2 } } }, (root) => {
+    assert.equal(runGate(["--record", "DEVELOP", "--task", "t22"], root).status, 0);
+    assert.equal(t22State(root).iterations.phase_gate_reexamine, 2);
+  });
+});
+
+test("3.1.3 U1: a stamped state that names no task still counts rounds, so the review cap fires", () => {
+  // WHY: a guard that left a task-less state's counters with their old owner made
+  // iterationsFor read 0 rounds used forever, so the cap never escalated (legacy fail-open). Pre-T22 and
+  // 3.1.2 escalate at round cap+1; this pins that.
+  withRoot("gate-313-u1-nocap-", { enforce: false, state: { pipeline_status: "running", iterations_task_id: "t22", iterations: { phase_gate_reexamine: 2 } } }, (root) => {
+    const codes = Array.from({ length: T22_CONFIG.max_iterations.code_review + 1 }, () => scored(root, "CODE_REVIEW", { overall: 7 }).status);
+    assert.deepEqual(codes, [...Array(T22_CONFIG.max_iterations.code_review).fill(1), 2]);
+  });
+});
+
+test("3.1.3 U1: legacy hand switch through --step only (no --record): each task keeps its own counters", () => {
+  // WHY: most legacy projects never call --record; they edit current_task_id by hand and run --step. That
+  // path parks and restores through recordDecision's switchCounters, not startTask (DESIGN.md U1 case E).
+  const handSet = (root, task) => { const s = t22State(root); s.current_task_id = task; writeFileSync(t22StatePath(root), JSON.stringify(s)); };
+  const state = { current_task_id: "t22", pipeline_status: "running", iterations_task_id: "t22", iterations: { phase_gate_reexamine: 2 } };
+  withRoot("gate-313-u1-case-e-", { enforce: false, state }, (root) => {
+    handSet(root, "t23");
+    assert.equal(scored(root, "CODE_REVIEW", { overall: 9.8 }).status, 0);
+    assert.equal(t22State(root).iterations.phase_gate_reexamine ?? 0, 0, "t23 does not inherit t22's rounds");
+    handSet(root, "t22");
+    const r = scored(root, "PHASE_GATE", { verdict: "FAIL" });
+    assert.equal(r.status, 1, r.out);
+    assert.equal(t22State(root).iterations.phase_gate_reexamine, 3, "2 restored + this FAIL");
+  });
+  // WHY: SKILL.md (3.1.3 Round counters) promises the opposite for a state with no iterations_task_id stamp:
+  // one shared counter set, as before 3.1.2. A --step that stamped or parked would split it silently.
+  const unstamped = { current_task_id: "t22", pipeline_status: "running", iterations: { phase_gate_reexamine: 2 } };
+  withRoot("gate-313-u1-case-e-unstamped-", { enforce: false, state: unstamped }, (root) => {
+    handSet(root, "t23");
+    assert.equal(scored(root, "CODE_REVIEW", { overall: 9.8 }).status, 0);
+    const s = t22State(root);
+    assert.equal(s.iterations.phase_gate_reexamine, 2, "t23 shares the one counter set");
+    assert.equal("iterations_by_task" in s || "iterations_task_id" in s, false, "--step neither parks nor stamps");
+  });
+});
+
+test("3.1.3 U1: a task id like __proto__ is a plain key: its counters park and restore, nothing is polluted", () => {
+  // WHY: PLAIN_NAME accepts "__proto__"; on a plain object its parked counters would vanish into the prototype.
+  withRoot("gate-313-u1-proto-", {}, (root) => {
+    assert.equal(rec(root, "DEVELOP").status, 0);
+    setIterations(root, { phase_gate_reexamine: 2 });
+    assert.equal(runGate(["--record", "DEVELOP", "--task", "__proto__"], root).status, 0);
+    setIterations(root, { visual_qa: 1 });
+    assert.equal(runGate(["--record", "DEVELOP", "--task", "t22"], root).status, 0);
+    const s = t22State(root);
+    assert.equal(s.iterations.phase_gate_reexamine, 2);
+    assert.deepEqual(Object.keys(s.iterations_by_task), ["__proto__"], "parked as an own key, not lost to the prototype");
+    assert.equal(runGate(["--record", "DEVELOP", "--task", "__proto__"], root).status, 0);
+    assert.equal(t22State(root).iterations.visual_qa, 1);
+  });
+});
+
+test("3.1.3 U1: a corrupt parked set is reported once per gate run, and a corrupt iterations is not parked as is", () => {
+  // WHY: one --step reads the parked set twice (iterationsFor, then switchCounters), so the warning printed
+  // twice; and a hand-corrupted `iterations` was parked unchecked, to resurface later against its owner.
+  withRoot("gate-313-u1-once-", { enforce: false, state: { current_task_id: "t22", pipeline_status: "running", iterations_task_id: "t23", iterations: {}, iterations_by_task: 5 } }, (root) => {
+    const r = runGateBoth(["--step", "CODE_REVIEW", "--scores", JSON.stringify({ overall: 9.8 })], root);
+    assert.equal(r.status, 0, r.out);
+    assert.equal((r.out.match(/iterations_by_task\b(?!\[).*\bnumber\b/g) ?? []).length, 1, r.out);
+  });
+  withRoot("gate-313-u1-park-", { enforce: false, state: { current_task_id: "t22", pipeline_status: "running", iterations_task_id: "t23", iterations: [1] } }, (root) => {
+    const r = runGateBoth(["--record", "DEVELOP"], root);
+    assert.equal(r.status, 0, r.out);
+    assert.deepEqual(t22State(root).iterations_by_task.t23, {}, "a non-object iterations parks as no counters");
+    // The loss is reported, as the corrupt parked-set paths report theirs; a silent reset hid lost outer caps.
+    assert.match(r.out, /iterations\b(?!_by_task).*\barray\b.*"t23"/, r.out);
+  });
+});
+
+test("3.1.3 U1: a task started from a task-less state takes back its own parked counters", () => {
+  // WHY: the task-less branch of startTask cleared the counters, so a task whose set was parked (after a
+  // hand edit dropped the task id) restarted at 0 and its outer caps no longer held (T22 C4 fail-open).
+  for (const enforce of [true, false]) {
+    const state = { pipeline_status: "running", iterations: { code_review: 1 }, iterations_by_task: { t22: { phase_gate_reexamine: 2 }, t9: { visual_qa: 1 } } };
+    withRoot("gate-313-u1-taskless-", { enforce, state }, (root) => {
+      assert.equal(runGate(["--record", "DEVELOP", "--task", "t22"], root).status, 0);
+      const s = t22State(root);
+      assert.equal(s.iterations.phase_gate_reexamine, 2, "t22's outer bound is back");
+      assert.deepEqual(Object.keys(s.iterations_by_task), ["t9"], "restored, not copied; other tasks stay parked");
+    });
+  }
+});
+
+test("3.1.3 U1: a task-less state never takes or drops the parked set of a task named \"null\"", () => {
+  // WHY: a null task id indexed the parked map as the key "null", so a task-less --step was judged on task
+  // "null"'s counters and then deleted them; that task restarted with fresh outer caps (T22 C4 fail-open).
+  const cap = T22_CONFIG.max_iterations.code_review;
+  const state = { pipeline_status: "running", iterations_task_id: "t23", iterations: {}, iterations_by_task: { null: { code_review: cap } } };
+  withRoot("gate-313-u1-nullkey-", { enforce: false, state }, (root) => {
+    const r = scored(root, "CODE_REVIEW", { overall: 7 });
+    assert.equal(r.status, 1, r.out); // judged on its own (no) counters, not task "null"'s cap
+    assert.deepEqual(t22State(root).iterations_by_task.null, { code_review: cap }, "task \"null\" keeps its parked set");
+  });
+});
+
+test("3.1.3 U1: unstamped (pre-3.1.2) counters belong to the task the state names, or to nobody", () => {
+  // WHY: a state written before 3.1.2 has counters but no iterations_task_id. Pre-T22 a new task started
+  // at 0; that must hold, and counters of a named task must come back when it is resumed.
+  for (const enforce of [true, false]) {
+    withRoot("gate-313-u1-unstamped-none-", { enforce, state: { pipeline_status: "running", iterations: { phase_gate_reexamine: 2 } } }, (root) => {
+      assert.equal(runGate(["--record", "DEVELOP", "--task", "t23"], root).status, 0);
+      assert.equal(t22State(root).iterations.phase_gate_reexamine ?? 0, 0, `enforce=${enforce}: nobody's counters are not inherited`);
+    });
+    withRoot("gate-313-u1-unstamped-named-", { enforce, state: { current_task_id: "t22", pipeline_status: "running", iterations: { phase_gate_reexamine: 2 } } }, (root) => {
+      assert.equal(runGate(["--record", "DEVELOP", "--task", "t23"], root).status, 0);
+      assert.equal(t22State(root).iterations.phase_gate_reexamine ?? 0, 0, `enforce=${enforce}: t23 starts at 0`);
+      assert.equal(runGate(["--record", "DEVELOP", "--task", "t22"], root).status, 0);
+      assert.equal(t22State(root).iterations.phase_gate_reexamine, 2, `enforce=${enforce}: t22 gets its counters back`);
+    });
+  }
+});
+
+test("3.1.3 U1: a hand-corrupted parked set is reported, then read as no counters (never used as the counter object)", () => {
+  // WHY: a non-object iterations_by_task or entry fell back to {} silently, or (an array entry) became
+  // state.iterations itself. The task's outer bounds are lost either way; the gate must say so.
+  const cases = [
+    // The stable parts only: which key is corrupt and what type it held.
+    [5, /iterations_by_task\b(?!\[).*\bnumber\b/],
+    [[{ visual_qa: 2 }], /iterations_by_task\b(?!\[).*\barray\b/], // an array set is corrupt too, not read as task "0"
+    [{ t22: 3 }, /iterations_by_task\["t22"\].*\bnumber\b/],
+    [{ t22: [1] }, /iterations_by_task\["t22"\].*\barray\b/],
+    ["abc", /iterations_by_task\b(?!\[).*\bstring\b/], // a string set would copy as {0:"a",1:"b",2:"c"}
+  ];
+  for (const [parked, warning] of cases) {
+    const state = { current_task_id: "t22", pipeline_status: "running", iterations_task_id: "t23", iterations: { visual_qa: 1 }, iterations_by_task: parked };
+    withRoot("gate-313-u1-corrupt-", { enforce: false, state }, (root) => {
+      const r = runGateBoth(["--record", "DEVELOP"], root);
+      assert.equal(r.status, 0, r.out);
+      assert.match(r.out, warning, JSON.stringify(parked));
+      const s = t22State(root);
+      assert.equal(Object.getPrototypeOf(s.iterations), Object.prototype, "an array entry is never the counter object");
+      assert.deepEqual(Object.entries(s.iterations).filter(([, n]) => n !== 0), [], "the current task starts with every counter at 0");
+      assert.deepEqual(s.iterations_by_task.t23, { visual_qa: 1 }, "the previous owner's set is still parked");
+      // Nothing from the corrupt set is written back: an array's or string's indexes would become task ids "0", "1".
+      assert.deepEqual(Object.keys(s.iterations_by_task), ["t23"], `${JSON.stringify(parked)}: no junk keys written`);
+    });
+  }
+});
+
+test("3.1.3 U4: a refused dual round prints no merge line (the merge runs only for a round that is recorded)", () => {
+  // WHY: the --scores-b merge moved after the config, state and order refusals; before, a refused round first
+  // printed "merged N reviewer(s)" for a review that was never recorded.
+  withRoot("gate-313-u4-refused-merge-", {}, (root) => {
+    assert.equal(rec(root, "DEVELOP").status, 0);
+    const before = t22Bytes(root);
+    const r = runGateBoth(["--step", "PHASE_GATE", "--scores", JSON.stringify({ verdict: "PASS" }), "--scores-b", JSON.stringify({ verdict: "PASS" })], root);
+    assert.equal(r.status, 3, r.out);
+    assert.match(r.out, /out of order: .*Nothing was recorded/, r.out); // positive marker: it was the order refusal
+    assert.doesNotMatch(r.out, /merged \d+ reviewer/, r.out);
+    assert.equal(t22Bytes(root), before, "the refused round wrote nothing");
+  });
+});
+
+test("3.1.3 U1: a task whose counters are parked is judged on them before any switch is written", () => {
+  // WHY: iterationsFor reads the parked set when iterations belong to another task; reading 0 there let a
+  // task at its review cap get fresh rounds (T22 C4 fail-open).
+  const cap = T22_CONFIG.max_iterations.code_review;
+  const state = { current_task_id: "t22", pipeline_status: "running", iterations_task_id: "t23", iterations: {}, iterations_by_task: { t22: { code_review: cap } } };
+  withRoot("gate-313-u1-parked-read-", { enforce: false, state }, (root) => {
+    const r = scored(root, "CODE_REVIEW", { overall: 7 });
+    assert.equal(r.status, 2, r.out);
+  });
+});
+
+test("3.1.3 U1: the task-switch warning prints only once the switch is written",
+  ROOT_SKIP, () => {
+  // WHY: the "starting <task>" warning printed before the refusals and the write, so a refused or
+  // dry-run switch announced a task start that never happened.
+  withRoot("gate-313-u1-warn-", {}, (root) => {
+    assert.equal(rec(root, "DEVELOP").status, 0);
+    const SWITCH_WARNING = /left unfinished .*starting t23/; // one regex for the positive and every negative check
+    const dry = runGate(["--record", "DEVELOP", "--task", "t23", "--dry-run"], root);
+    assert.equal(dry.status, 0, dry.out);
+    assert.doesNotMatch(dry.out, SWITCH_WARNING);
+    chmodSync(t22StatePath(root), 0o444);
+    const ro = runGate(["--record", "DEVELOP", "--task", "t23"], root);
+    assert.equal(ro.status, 3, ro.out);
+    assert.doesNotMatch(ro.out, SWITCH_WARNING);
+    chmodSync(t22StatePath(root), 0o644);
+    writeFileSync(join(root, ".aid/pipeline/ESCALATION.json"), "{ corrupt");
+    const esc = runGate(["--record", "DEVELOP", "--task", "t23"], root);
+    assert.equal(esc.status, 2, esc.out);
+    assert.doesNotMatch(esc.out, SWITCH_WARNING);
+    rmSync(join(root, ".aid/pipeline/ESCALATION.json"));
+    assert.match(runGate(["--record", "DEVELOP", "--task", "t23"], root).out, SWITCH_WARNING);
+  });
+});
+
+test("3.1.3 U1: a state that names its task only as task_id is a task (DEVELOP needs no --task)", () => {
+  // WHY: recordStep read current_task_id while every other reader uses taskOf, so this state was refused.
+  withRoot("gate-313-u1-taskid-", { state: { task_id: "t22", pipeline_status: "running" } }, (root) => {
+    const r = rec(root, "DEVELOP");
+    assert.equal(r.status, 0, r.out);
+    assert.equal(t22State(root).step_history.at(-1).task_id, "t22");
+    // The same reading holds for the switch warning: leaving this unfinished task for another one is announced,
+    // as it is for a state that names its task as current_task_id.
+    const next = runGate(["--record", "DEVELOP", "--task", "t23"], root);
+    assert.equal(next.status, 0, next.out);
+    assert.match(next.out, /task t22 is left unfinished .*starting t23/, next.out);
+  });
+});
+
+test("3.1.3 U4: a malformed --scores-b exits 3 and writes nothing, enforced or legacy", () => {
+  // WHY: the --scores-b parse moved after the config, state and order checks (U4 needs `enforced`); its own
+  // error path must still refuse the round, not merge a phantom second review.
+  for (const enforce of [true, false]) {
+    withRoot("gate-313-u4-badb-", { enforce }, (root) => {
+      if (enforce) chainUpTo(root, "PHASE_GATE");
+      const before = t22Bytes(root);
+      const r = runGateBoth(["--step", "PHASE_GATE", "--scores", JSON.stringify({ verdict: "PASS" }), "--scores-b", "not json"], root);
+      assert.equal(r.status, 3, `enforce=${enforce}: ${r.out}`);
+      assert.match(r.out, /--scores-b is not JSON/, `enforce=${enforce}`);
+      assert.equal(t22Bytes(root), before, `enforce=${enforce}: nothing written`);
+    });
+  }
+});
+
+test("3.1.3 U1: an ordinary task switch parks counters with no false corruption warning", () => {
+  // WHY: each guard in parkedOf/parkedEntry/switchCounters has a clause that keeps a VALID
+  // or absent set from being reported as lost; a false alarm on every switch teaches the agent to ignore the real one.
+  const LOST = /must be an object/;
+  const base = { current_task_id: "t22", pipeline_status: "running", iterations_task_id: "t23" };
+  const cases = [
+    [{ iterations: { visual_qa: 1 } }, { visual_qa: 1 }], // no parked set yet (first switch)
+    [{ iterations: { visual_qa: 1 }, iterations_by_task: { t9: {} } }, { visual_qa: 1 }], // a valid parked set
+    [{ iterations: null }, {}], // nothing to lose: parks no counters, never a null
+    [{}, {}], // iterations absent
+  ];
+  for (const [extra, parkedT23] of cases) {
+    withRoot("gate-313-u1-nofalse-", { enforce: false, state: { ...base, ...extra } }, (root) => {
+      const r = runGateBoth(["--record", "DEVELOP"], root);
+      assert.equal(r.status, 0, r.out);
+      assert.match(r.out, /DEVELOP → DONE/, r.out); // positive marker
+      assert.doesNotMatch(r.out, LOST, JSON.stringify(extra));
+      assert.deepEqual(t22State(root).iterations_by_task.t23, parkedT23, JSON.stringify(extra));
+    });
+  }
+  // A number is corrupt too (not only an array): reported, and parked as no counters.
+  withRoot("gate-313-u1-num-", { enforce: false, state: { ...base, iterations: 5 } }, (root) => {
+    const r = runGateBoth(["--record", "DEVELOP"], root);
+    assert.match(r.out, /iterations\b(?!_by_task).*\bnumber\b.*"t23"/, r.out);
+    assert.deepEqual(t22State(root).iterations_by_task.t23, {});
+  });
+  // The current task's own counters are not a switch: nothing parked, nothing written to iterations_by_task.
+  withRoot("gate-313-u1-same-", { enforce: false, state: { current_task_id: "t22", pipeline_status: "running", iterations_task_id: "t22", iterations: { code_review: 1 } } }, (root) => {
+    assert.equal(scored(root, "CODE_REVIEW", { overall: 7 }).status, 1);
+    assert.equal("iterations_by_task" in t22State(root), false);
+  });
+  withRoot("gate-313-u1-fresh-", { enforce: false, state: { pipeline_status: "running", iterations: { code_review: 1 } } }, (root) => {
+    assert.equal(runGate(["--record", "DEVELOP", "--task", "t22"], root).status, 0);
+    assert.equal("iterations_by_task" in t22State(root), false, "no parked set to take back, so none is written");
+  });
+});
+
+test("3.1.3 U1: a parked task's fail counter is read from its parked set, and a stamped owner keeps its set", () => {
+  // WHY: a parked task with no entry must read 0 fix cycles (not crash or lose the cap), and
+  // startTask must not overwrite a stamp it did not write: t23's re-examine rounds come back when t23 resumes.
+  withRoot("gate-313-u1-failcap-", { enforce: false, state: { current_task_id: "t22", pipeline_status: "running", iterations_task_id: "t23", iterations: { test_fix: 2 } } }, (root) => {
+    const r = rec(root, "TDD", "FAIL");
+    assert.equal(r.status, 1, r.out);
+    assert.equal(t22State(root).iterations.test_fix, 1, "t22's own first fix cycle, not t23's 2");
+  });
+  withRoot("gate-313-u1-stamped-", { enforce: false, state: { pipeline_status: "running", iterations_task_id: "t23", iterations: { phase_gate_reexamine: 2 } } }, (root) => {
+    assert.equal(runGate(["--record", "DEVELOP", "--task", "t22"], root).status, 0);
+    assert.equal(runGate(["--record", "DEVELOP", "--task", "t23"], root).status, 0);
+    assert.equal(t22State(root).iterations.phase_gate_reexamine, 2);
+  });
+});
+
+test("3.1.3 U1: the task-switch warning is enforce_order only, needs a running task, and nothing prints without one", () => {
+  // WHY: each clause of the warning's guard keeps it off a case where it would be false.
+  const SWITCH = /left unfinished/;
+  const cases = [
+    ["legacy", { enforce: false }],
+    ["paused", { state: { current_task_id: "t22", pipeline_status: "paused" } }],
+    ["task-less", { state: { pipeline_status: "running", step_history: [{ recorded_by: "gate.mjs", step: "DEVELOP", result: "PASS" }] } }],
+  ];
+  for (const [name, opts] of cases) {
+    withRoot("gate-313-u1-switch-", opts, (root) => {
+      // A recorded row first: with no row in the order window the warning never fires, and the case would be vacuous.
+      if (name !== "task-less") assert.equal(rec(root, "DEVELOP").status, 0, name);
+      const r = runGateBoth(["--record", "DEVELOP", "--task", "t23"], root);
+      assert.equal(r.status, 0, `${name}: ${r.out}`);
+      assert.match(r.out, /DEVELOP → DONE/, name);
+      assert.doesNotMatch(r.out, SWITCH, name);
+    });
+  }
+  // A record with no switch prints the decision only: no stray line before it.
+  withRoot("gate-313-u1-nostray-", {}, (root) => {
+    const r = runGateBoth(["--record", "DEVELOP"], root);
+    const lines = r.out.split("\n").filter((l) => l.trim());
+    assert.equal(lines.length, 1, r.out);
+    assert.match(lines[0], /DEVELOP → DONE/, r.out);
+    assert.doesNotMatch(r.out, SWITCH, r.out);
+  });
+  // Only DEVELOP needs a task: a legacy task-less AR_DESIGN row is still recorded, as pre-3.1.3.
+  withRoot("gate-313-u1-notask-", { enforce: false, state: { pipeline_status: "running" } }, (root) => {
+    const r = rec(root, "AR_DESIGN", "DONE");
+    assert.equal(r.status, 0, r.out);
+    assert.equal(t22State(root).step_history.length, 1);
+  });
+});
+
+test("3.1.3 U7: the order check reads the whole chain, not only the step just before", () => {
+  // WHY: a re-run CODE_REVIEW after TEST_REVIEW must not let PHASE_GATE through on a stale TEST_REVIEW pass.
+  withRoot("gate-313-u7-", {}, (root) => {
+    chainUpTo(root, "PHASE_GATE");
+    const again = scored(root, "CODE_REVIEW", { overall: 9.6 });
+    assert.equal(again.status, 0, again.out);
+    const before = t22Bytes(root);
+    const r = scored(root, "PHASE_GATE", { verdict: "PASS" });
+    assert.equal(r.status, 3, r.out);
+    assert.match(r.out, /TEST_REVIEW/, "refused by the order check, which names the stale step");
+    assert.equal(t22Bytes(root), before, "a refused step writes nothing");
+    // Running the later steps again is what clears it: the refusal was about the chain, not PHASE_GATE itself.
+    for (const [name, run] of CHAIN.slice(2, 7)) assert.equal(run(root).status, 0, name);
+    assert.equal(scored(root, "PHASE_GATE", { verdict: "PASS" }).status, 0);
+  });
+});
+
+test("3.1.3 U7: --brief-check reads a value that starts with -- as a file name (pre-T22 argument reading)", () => {
+  // WHY: --brief-check reads its path with arg(), not argNoFlag(); switching it to argNoFlag would turn a brief named
+  // "--draft.md" into a missing argument, a silent regression from pre-T22 argument reading.
+  for (const enforce of [true, false]) {
+    withRoot("gate-313-u7-arg-", { enforce, state: null }, (root) => {
+      withSurfaceCap(root, enforce);
+      writeFileSync(join(root, "--draft.md"), brief(["surfaces:", SURFACE("a", "a/")].join("\n")));
+      // spawnSync + an exit assertion, not execFileSync: a wrong exit must fail as an assertion that says so,
+      // not as a thrown "Command failed" that any other crash would also produce.
+      const r = spawnSync(process.execPath, [GATE_MJS, "--brief-check", "--draft.md", "--dry-run", "--root", root],
+        { cwd: root, encoding: "utf8", env: gateEnv() });
+      assert.equal(r.status, 0, `enforce=${enforce}: ${r.stdout}${r.stderr}`);
+      assert.match(r.stdout, /BRIEF_SCOPE -> PASS/);
+      assert.equal(existsSync(t22StatePath(root)), false, "a dry run writes nothing");
+    });
   }
 });

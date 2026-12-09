@@ -395,12 +395,19 @@ def test_transcript_fallback_prefers_userprofile_over_home(layout):
     assert _blocked(r) and 'missing CODE_REVIEW' in r.stdout, r.stdout
 
 
-def test_python_probe_runs_before_python3(layout):
+def test_python_probe_runs_before_python3(layout, tmp_path):
     """WHY: Known limit 14, "python is tried first": a python3 that answers the `-c ''` probe but cannot
-    run the transcript script must not be chosen while a working `python` exists."""
+    run the transcript script must not be chosen while a working `python` exists. The stub is a program on
+    PATH, not a shell function: with enforce_order the reader runs through `timeout`, which execs programs
+    and never sees a function, so a function stub would not reach it."""
     _gate(layout, '--record', 'DEVELOP', '--task', 't22')
     tp = _transcript(layout, 'Read', 'app.py')
-    stub = 'python3() { if [ "$#" -eq 2 ] && [ "$1" = -c ] && [ -z "$2" ]; then return 0; fi; return 1; }; export -f python3;'
+    fake = tmp_path / 'py3bin'
+    fake.mkdir()
+    f = fake / 'python3'
+    f.write_text('#!/bin/bash\nif [ "$#" -eq 2 ] && [ "$1" = -c ] && [ -z "$2" ]; then exit 0; fi\nexit 1\n')
+    f.chmod(0o755)
+    stub = f'export PATH="$(cygpath -u {shlex.quote(fake.as_posix())} 2>/dev/null || echo {shlex.quote(fake.as_posix())})":"$PATH";'
     r = _stop(layout, {'session_id': 's2', 'cwd': str(layout), 'transcript_path': tp}, env=stub)
     assert r.returncode == 0 and not _blocked(r) and 'not bound to a session' in r.stdout, r.stdout
 
@@ -882,12 +889,14 @@ def test_order_check_spawns_gate_only_for_enforced_projects(layout, tmp_path, le
     log = tmp_path / 'node-calls.log'
     wrap = (f'node() {{ printf "%s\\n" "$*" >> {shlex.quote(log.as_posix())}; command node "$@"; }}; export -f node; '
             'export DEV_GATE_NO_TIMEOUT_BIN=1;')
-    _stop(layout, env=wrap)
+    r = _stop(layout, env=wrap)
     calls = log.read_text() if log.exists() else ''
     if legacy:
         assert '--check-complete' not in calls, calls
+        assert r.returncode == 0 and not _blocked(r), r.stdout
     else:
         assert '--check-complete' in calls, calls
+        assert _blocked(r) and 'CODE_REVIEW' in r.stdout, r.stdout  # blocked by the order check: it names the missing step
 
 
 _NO_RUNTIME = ('command() { [ "$1" = -v ] && case "$2" in node|python|python3) return 1;; esac; builtin command "$@"; }; '
@@ -1219,3 +1228,218 @@ def test_bypass_hint_never_reaches_the_agent(layout):
     _chain(layout, stop_before='CODE_REVIEW')
     r = _stop(layout)
     assert _blocked(r) and 'SKIP_PIPELINE_GATE' not in r.stdout
+
+
+# ── 3.1.3 U6: a subagent's writes are this session's writes (enforce_order only) ──
+
+def _subagent_transcript(tp, rel_dir, proj, tool, *rels):
+    """A subagent transcript the way Claude Code writes it: <parent transcript stem>/subagents/[...]/agent-*.jsonl."""
+    d = os.path.join(os.path.splitext(tp)[0], 'subagents', *rel_dir)
+    os.makedirs(d, exist_ok=True)
+    lines = []
+    for rel in rels:
+        target = proj / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text('x = 1\n')
+        lines.append(json.dumps({'message': {'content': [{'type': 'tool_use', 'name': tool, 'input': {'file_path': str(target)}}]}}))
+    with open(os.path.join(d, 'agent-a1.jsonl'), 'w') as fh:
+        fh.write('\n'.join(lines) + '\n')
+
+
+@pytest.mark.parametrize('git', [False, True], ids=['no-git', 'git'])
+@pytest.mark.parametrize('nest', [(), ('workflows', 'wf_1')], ids=['task-agent', 'workflow-agent'])
+def test_subagent_write_ends_the_read_only_exemption_of_an_unbound_run(layout, nest, git):
+    """WHY: a Task/Agent subagent's Write/Edit calls are not in the parent transcript, so a session that wrote
+    all its source through subagents looked read-only and its unbound run was never order-checked. The
+    exemption reads the transcript in a git project too (git only supplies the language checks' file list)."""
+    if git:
+        subprocess.run(['git', 'init', '-q'], cwd=layout, check=True)
+    _gate(layout, '--record', 'DEVELOP', '--task', 't22')
+    tp = _transcript(layout, 'Read', 'notes.py')
+    _subagent_transcript(tp, nest, layout, 'Edit', 'app.py')
+    r = _stop(layout, {'session_id': 's2', 'cwd': str(layout), 'transcript_path': tp})
+    assert _blocked(r) and 'missing CODE_REVIEW' in r.stdout, r.stdout
+
+
+def test_subagent_read_handles_glob_characters_in_the_transcript_path(layout):
+    """WHY: the transcript path comes from the user's home folder; a [, * or ? in it is part of the name. Read
+    as a glob pattern, `[x]` matches only the single letter x, so the subagent read found nothing and a
+    session that wrote through subagents looked read-only again."""
+    _gate(layout, '--record', 'DEVELOP', '--task', 't22')
+    tp0 = _transcript(layout, 'Read', 'notes.py')
+    odd = layout.parent / 'home [x]'
+    odd.mkdir()
+    tp = str(odd / 'session.jsonl')
+    shutil.copy(tp0, tp)
+    _subagent_transcript(tp, (), layout, 'Edit', 'app.py')
+    r = _stop(layout, {'session_id': 's2', 'cwd': str(layout), 'transcript_path': tp})
+    assert _blocked(r) and 'missing CODE_REVIEW' in r.stdout, r.stdout
+
+
+def test_only_agent_transcripts_in_the_subagents_folder_count(layout):
+    """WHY: Claude Code names a subagent's transcript agent-*.jsonl; any other .jsonl in that folder (a tool's
+    own log, a stray copy) is not a subagent of this session and must not end the read-only exemption."""
+    _gate(layout, '--record', 'DEVELOP', '--task', 't22')
+    tp = _transcript(layout, 'Read', 'notes.py')
+    _subagent_transcript(tp, (), layout, 'Edit', 'app.py')
+    d = os.path.join(os.path.splitext(tp)[0], 'subagents')
+    os.replace(os.path.join(d, 'agent-a1.jsonl'), os.path.join(d, 'notes-a1.jsonl'))
+    r = _stop(layout, {'session_id': 's2', 'cwd': str(layout), 'transcript_path': tp})
+    assert not _blocked(r) and 'not bound to a session' in r.stdout, r.stdout
+
+
+@pytest.mark.parametrize('killer', ['', 'export DEV_GATE_NO_TIMEOUT_BIN=1;'], ids=['timeout-bin', 'watchdog'])
+def test_another_sessions_subagent_writes_do_not_count(layout, killer):
+    """WHY: subagent transcripts live under the session's own transcript stem; another session's folder
+    must not end this session's read-only exemption. Run through both time-budget paths: a read that
+    finishes in time must come back as "no writes", not as unknown (which would keep the run checked)."""
+    _gate(layout, '--record', 'DEVELOP', '--task', 't22')
+    tp = _transcript(layout, 'Read', 'notes.py')
+    other = os.path.join(os.path.dirname(tp), 'other-session.jsonl')
+    _subagent_transcript(other, (), layout, 'Edit', 'app.py')
+    r = _stop(layout, {'session_id': 's2', 'cwd': str(layout), 'transcript_path': tp}, env=killer)
+    assert not _blocked(r) and 'not bound to a session' in r.stdout, r.stdout
+
+
+@pytest.mark.parametrize('sibling', [False, True], ids=['alone', 'with-unreadable-sibling'])
+def test_no_git_a_subagent_syntax_error_is_checked(layout, sibling):
+    """WHY: in a project with no git the language checks get their changed-file list from the transcript
+    read; a file a subagent broke must reach py_compile like one the session wrote itself, or a certified
+    run ends its turn on a syntax error nobody checked. One subagent transcript that cannot be opened
+    (removed between glob and open; here a folder with the transcript's name) must not hide the others."""
+    _chain(layout)   # certified: the order check passes, so only the language checks can block
+    tp = _transcript(layout, 'Read', 'notes.py')
+    _subagent_transcript(tp, (), layout, 'Write', 'bad.py')
+    if sibling:
+        # 'agent-00' sorts before the real 'agent-a1', so the bad one is met first and must not end the read
+        os.makedirs(os.path.join(os.path.splitext(tp)[0], 'subagents', 'agent-00.jsonl'))
+    (layout / 'bad.py').write_text('def broken(:\n')
+    r = _stop(layout, {'session_id': 's1', 'cwd': str(layout), 'transcript_path': tp})
+    assert _blocked(r) and 'Python syntax error' in r.stdout and 'bad.py' in r.stdout, r.stdout
+
+
+@pytest.mark.parametrize('mode', ['off', 'err'])
+def test_without_enforce_order_subagent_transcripts_are_not_read(layout, mode):
+    """WHY: the subagent read is part of the enforce_order rules only; in a legacy project (off) and with a
+    config the hook cannot judge (err) subagent transcripts do not change the Stop outcome: it is the same
+    with or without them. (This compares the hook with itself; the diff against the 3.1.2 hook is the one-off
+    parity run, 144 cases, 0 diffs, kept with the PHASE_GATE evidence.) The subagent's file has a syntax error,
+    so a subagent read that leaked into these modes would have to change the outcome (py_compile would block)."""
+    _chain(layout)   # certified, so neither mode blocks on the step order and the language checks run
+    cfg = layout / '.aid' / 'pipeline' / 'config.json'
+    c = json.loads(cfg.read_text())
+    if mode == 'off':
+        c.pop('enforce_order', None)
+    else:
+        c['enforce_order'] = 'yes'   # not a boolean: the hook cannot judge it (written after CERTIFICATION, which gate.mjs would refuse)
+    cfg.write_text(json.dumps(c))
+    tp = _transcript(layout, 'Read', 'notes.py')
+    (layout / 'bad.py').write_text('def broken(:\n')   # exists in both runs; only the subagent transcript differs
+    payload = {'session_id': 's2', 'cwd': str(layout), 'transcript_path': tp}
+    without = _stop(layout, payload)
+    _subagent_transcript(tp, (), layout, 'Write', 'bad.py')
+    (layout / 'bad.py').write_text('def broken(:\n')
+    with_sub = _stop(layout, payload)
+    assert not _blocked(without), without.stdout   # the broken file is invisible to these modes without git
+    assert (with_sub.returncode, with_sub.stdout) == (without.returncode, without.stdout), (without.stdout, with_sub.stdout)
+
+
+def test_no_git_no_pipeline_state_a_syntax_error_is_still_checked(layout):
+    """WHY: with no state.json the order check never loads this session's writes, so the no-git language
+    checks must load them themselves before building their file list; otherwise an enforce_order project
+    with no running task would skip py_compile on a file the session broke (3.1.2 checked it)."""
+    _state_path(layout).unlink()
+    tp = _transcript(layout, 'Write', 'bad.py')
+    (layout / 'bad.py').write_text('def broken(:\n')
+    r = _stop(layout, {'session_id': 's1', 'cwd': str(layout), 'transcript_path': tp})
+    assert _blocked(r) and 'Python syntax error' in r.stdout and 'bad.py' in r.stdout, r.stdout
+
+
+def test_err_mode_no_git_a_parent_syntax_error_is_still_checked(layout):
+    """WHY: with no git the changed-file list comes from the transcript read, which since 3.1.3 is read once
+    and reused. In err mode (a config the hook cannot judge) that list must still reach py_compile exactly as
+    in 3.1.2, or a syntax error the session wrote passes unchecked."""
+    _chain(layout)   # certified, so err mode does not block on the step order
+    cfg = layout / '.aid' / 'pipeline' / 'config.json'
+    c = json.loads(cfg.read_text())
+    c['enforce_order'] = 'yes'   # not a boolean: err mode (written after CERTIFICATION, which gate.mjs would refuse)
+    cfg.write_text(json.dumps(c))
+    tp = _transcript(layout, 'Write', 'bad.py')
+    (layout / 'bad.py').write_text('def broken(:\n')
+    r = _stop(layout, {'session_id': 's1', 'cwd': str(layout), 'transcript_path': tp})
+    assert _blocked(r) and 'Python syntax error' in r.stdout and 'bad.py' in r.stdout, r.stdout
+
+
+def test_err_mode_a_killed_reader_reads_as_3_1_2(layout, tmp_path):
+    """WHY: err mode (a config the hook cannot judge) keeps the 3.1.2 reader and its output. A reader killed
+    by a signal (exit 137, e.g. the OOM killer) must read like any other failed read there (unknown writes),
+    with no budget note that 3.1.2 never printed; that note belongs to the enforce_order read only."""
+    _chain(layout)   # certified, so err mode does not block on the step order and the summary is printed
+    cfg = layout / '.aid' / 'pipeline' / 'config.json'
+    c = json.loads(cfg.read_text())
+    c['enforce_order'] = 'yes'   # not a boolean: err mode (written after CERTIFICATION, which gate.mjs would refuse)
+    cfg.write_text(json.dumps(c))
+    tp = _transcript(layout, 'Read', 'notes.py')
+    # A git project with one changed .py file, so the language checks run and their summary (where a
+    # budget note would show) is printed; without a changed file the note could never be seen.
+    subprocess.run(['git', 'init', '-q'], cwd=layout, check=True)
+    (layout / 'mod.py').write_text('x = 1\n')
+    real = shutil.which('python') or shutil.which('python3')
+    runs = {}
+    marks = tmp_path / 'fired.log'
+    for how in ('kill -9 $$', 'exit 2'):
+        fake = tmp_path / ('bin-' + how.split()[0])
+        fake.mkdir()
+        for name in ('python', 'python3'):
+            f = fake / name
+            # The err-mode reader gets no --subagents argument, so it is found by its script text ("tool_use").
+            # The fake logs each time it fires; the assert below fails if a rename stops it from firing.
+            f.write_text(f'#!/bin/bash\ncase "$*" in *tool_use*) echo {shlex.quote(how)} >> {shlex.quote(marks.as_posix())}; {how};; esac\nexec {shlex.quote(real.replace(chr(92), "/"))} "$@"\n')
+            f.chmod(0o755)
+        runs[how] = _stop(layout, {'session_id': 's2', 'cwd': str(layout), 'transcript_path': tp},
+                          env=f'export PATH="$(cygpath -u {shlex.quote(fake.as_posix())} 2>/dev/null || echo {shlex.quote(fake.as_posix())})":"$PATH";')
+    killed, failed = runs['kill -9 $$'], runs['exit 2']
+    fired = marks.read_text() if marks.exists() else ''
+    assert 'kill -9' in fired and 'exit 2' in fired, fired   # both fakes really cut the reader short
+    assert 'language checks' in killed.stdout, killed.stdout   # the summary is printed, so a note would show
+    assert 'session-writes' not in killed.stdout, killed.stdout
+    assert (killed.returncode, killed.stdout) == (failed.returncode, failed.stdout), (killed.stdout, failed.stdout)
+
+
+@pytest.mark.parametrize('killer,stubborn', [('', ''), ('export DEV_GATE_NO_TIMEOUT_BIN=1;', ''), ('', "trap '' TERM; ")],
+                         ids=['timeout-bin', 'watchdog', 'timeout-bin-ignores-term'])
+def test_a_slow_transcript_read_is_cut_off_by_the_time_budget(layout, tmp_path, killer, stubborn):
+    """WHY: with enforce_order the transcript read (parent plus subagents) runs inside the hook's shared time
+    budget; unbounded, a slow read (a huge transcript, a slow disk) held the Stop for as long as it took. Cut
+    off, the writes are unknown, so the run stays checked (fail closed) and the order check that has no time
+    left is reported NOT VERIFIED, never as a pass; so is a reader that ignores the TERM and has to be killed
+    (`timeout -k`, exit 137). The interpreter is slowed only for the transcript reader, the one python call
+    the hook passes --subagents: the largest real session on the dev machine (569 subagent transcripts,
+    329 MB) reads in under 3 s, so a real transcript cannot prove a 5 s cut-off, and slowing every python
+    call would also cut off the gate's other checks."""
+    _gate(layout, '--record', 'DEVELOP', '--task', 't22')
+    tp = _transcript(layout, 'Read', 'notes.py')
+    fake = tmp_path / 'slowbin'
+    fake.mkdir()
+    real = shutil.which('python') or shutil.which('python3')
+    for name in ('python', 'python3'):
+        f = fake / name
+        # Keyed on the LAST argument only: the reader's script text also contains the word "--subagents", so
+        # matching anywhere in "$*" would fire even if the hook stopped passing the argument.
+        f.write_text(f'#!/bin/bash\nlast="${{@: -1}}"\necho "{name} last=$last" >> {shlex.quote((tmp_path / "calls.log").as_posix())}\nif [ "$last" = --subagents ]; then {stubborn}sleep 60; fi\nexec {shlex.quote(real.replace(chr(92), "/"))} "$@"\n')
+        f.chmod(0o755)
+    t0 = time.monotonic()
+    r = _stop(layout, {'session_id': 's2', 'cwd': str(layout), 'transcript_path': tp},
+              env=f'export PATH="$(cygpath -u {shlex.quote(fake.as_posix())} 2>/dev/null || echo {shlex.quote(fake.as_posix())})":"$PATH" DEV_GATE_BUDGET=5; {killer}')
+    took = time.monotonic() - t0
+    # budget 5 s + `timeout -k` grace 2 s + the rest of the Stop on Windows (measured 10.7-17 s per variant,
+    # so 45 s leaves room for a loaded nightly host); unbounded, the fake read alone sleeps 60 s
+    assert took < 45, took
+    calls = (tmp_path / 'calls.log').read_text() if (tmp_path / 'calls.log').exists() else 'NO CALLS'
+    assert 'last=--subagents' in calls, calls   # the hook passed --subagents as the reader's argument, so the fake fired
+    assert 'not bound to a session' not in r.stdout, (r.stdout, calls, took)   # unknown writes are not "none"
+    assert 'NOT VERIFIED' in r.stdout, r.stdout
+    assert 'session-writes' in r.stdout, r.stdout   # the cut-off read itself is reported, not only the order check
+    assert 'pipeline-order' in r.stdout, r.stdout   # and the order check, left with no budget, is reported too
+    # SKILL.md item 20: with the budget spent the order check is NOT VERIFIED and the Stop is allowed (fail open, noted)
+    assert r.returncode == 0 and not _blocked(r), r.stdout

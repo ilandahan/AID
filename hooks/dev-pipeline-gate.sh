@@ -137,7 +137,11 @@ except Exception:
 # the pre-T22 rule.
 # Computed once per Stop into $enforce_mode (below, before section 0c).
 # python if it runs, else python3 (Windows `python` can be the Store stub). Defined before its first user.
-_py() { if python -c '' >/dev/null 2>&1; then python "$@"; else python3 "$@"; fi; }
+# _py_pick sets $PYBIN to that program's name (empty when neither runs), the one copy of the rule: _py calls
+# it, and so does _edited_this_session, which needs a program run_bounded can exec, not a shell function.
+# Each caller declares PYBIN local, so the answer never outlives the call (no subshell: this runs per Stop).
+_py_pick() { if python -c '' >/dev/null 2>&1; then PYBIN=python; elif python3 -c '' >/dev/null 2>&1; then PYBIN=python3; else PYBIN=""; fi; }
+_py() { local PYBIN; _py_pick; "${PYBIN:-python3}" "$@"; }
 _enforce_mode() {
   local cfg="$ROOT/.aid/pipeline/config.json" m=""
   if [ ! -e "$cfg" ]; then m=off
@@ -305,12 +309,22 @@ fi
 # `python` if it RUNS, else `python3` (stock macOS and many Linux hosts have only python3; on Windows
 # `python` can be the Store alias stub, found on PATH but exiting 9009). With neither, the call fails
 # and this session's writes are unknown.
-# $1 = the interpreter to call, default _py. _all_changed passes bare `python` for a legacy project (no
+# $1 = the interpreter to call; default: the program _py_pick names (python if it runs, else python3),
+# as a name run_bounded can exec. _all_changed passes bare `python` for a legacy project (no
 # enforce_order): before T22 this reader ran bare `python`, so on a python3-only host a legacy project
 # git cannot describe had no changed-file list and its Stop passed; that must stay so (brief line 7).
 _edited_this_session() {
-  printf '%s' "$input" | "${1:-_py}" -c '
-import json, os, sys
+  # Unless enforce_order is on, this is the 3.1.2 reader: parent transcript only, unbounded. That covers
+  # off (legacy) and err (a config the hook cannot judge, whose outcome must not change, brief line 14).
+  # With enforce_order on, the subagents' transcripts count too (the reader's --subagents argument), inside
+  # the shared time budget (rc 124 = cut off: the writes are unknown, so the run stays checked).
+  local py=${1:-} sub="" bound="" PYBIN
+  [ "${enforce_mode:-err}" = on ] && { sub=--subagents; bound=run_bounded; }
+  if [ -z "$py" ]; then
+    _py_pick; py=$PYBIN; [ -n "$py" ] || return 2   # neither runs = unknown (2), as before
+  fi
+  printf '%s' "$input" | $bound "$py" -c '
+import glob, json, os, sys
 try:
     d = json.loads(sys.stdin.buffer.read().decode("utf-8-sig"))   # T17 I-18
 except Exception:
@@ -327,7 +341,6 @@ if not tp or not os.path.isfile(tp):
     home = os.environ.get("USERPROFILE") or os.environ.get("HOME") or ""
     tp = ""
     if sid and home:
-        import glob
         hits = glob.glob(os.path.join(home, ".claude", "projects", "*", sid + ".jsonl"))
         if hits:
             tp = hits[0]
@@ -335,40 +348,56 @@ if not tp or not os.path.isfile(tp):
         raise SystemExit(2)
 root = os.path.abspath(os.getcwd())
 out, seen = [], set()
+tps = [tp]
+if sys.argv[1:] == ["--subagents"]:
+    # The tool calls of a Task/Agent subagent are not in the parent transcript: Claude Code writes them to
+    # <transcript stem>/subagents/[workflows/<id>/]agent-*.jsonl, a folder named after THIS session id,
+    # so they are writes of this session and of no other.
+    # glob.escape: a [, * or ? in the home path is part of the name, not a pattern
+    tps += sorted(glob.glob(os.path.join(glob.escape(os.path.splitext(tp)[0]), "subagents", "**", "agent-*.jsonl"), recursive=True))
+def _lines():
+    for i, t in enumerate(tps):
+        try:
+            fh = open(t, encoding="utf-8", errors="replace")
+        except OSError:
+            if i == 0:
+                raise   # the parent transcript stays strict: unreadable = unknown (exit 2), as in 3.1.2
+            continue    # a subagent transcript gone or unreadable (removed between glob and open): skip it
+        with fh:
+            yield from fh
 try:
-    with open(tp, encoding="utf-8", errors="replace") as fh:
-        for line in fh:
-            if "file_path" not in line and "notebook_path" not in line:
+    for line in _lines():
+        if "file_path" not in line and "notebook_path" not in line:
+            continue
+        try:
+            entry = json.loads(line)
+        except Exception:
+            continue
+        content = (entry.get("message") or {}).get("content")
+        if not isinstance(content, list):
+            continue
+        for block in content:
+            if not isinstance(block, dict) or block.get("type") != "tool_use":
                 continue
+            if block.get("name") not in ("Write", "Edit", "NotebookEdit"):
+                continue
+            inp = block.get("input") or {}
+            p = inp.get("file_path") or inp.get("notebook_path") or ""   # NotebookEdit: notebook_path
+            if not p or p in seen:
+                continue
+            seen.add(p)
             try:
-                entry = json.loads(line)
+                ap = os.path.abspath(p)
+                # normcase: on Windows commonpath keeps the case of the FIRST path, so c: vs C: dropped every file
+                nc = os.path.normcase
+                if os.path.isfile(ap) and nc(os.path.commonpath([ap, root])) == nc(root):
+                    out.append(os.path.relpath(ap, root).replace(chr(92), "/"))
             except Exception:
                 continue
-            content = (entry.get("message") or {}).get("content")
-            if not isinstance(content, list):
-                continue
-            for block in content:
-                if not isinstance(block, dict) or block.get("type") != "tool_use":
-                    continue
-                if block.get("name") not in ("Write", "Edit", "NotebookEdit"):
-                    continue
-                inp = block.get("input") or {}
-                p = inp.get("file_path") or inp.get("notebook_path") or ""   # NotebookEdit: notebook_path
-                if not p or p in seen:
-                    continue
-                seen.add(p)
-                try:
-                    ap = os.path.abspath(p)
-                    # normcase: on Windows commonpath keeps the case of the FIRST path, so c: vs C: dropped every file
-                    nc = os.path.normcase
-                    if os.path.isfile(ap) and nc(os.path.commonpath([ap, root])) == nc(root):
-                        out.append(os.path.relpath(ap, root).replace(chr(92), "/"))
-                except Exception:
-                    continue
 except Exception:
     raise SystemExit(2)
 sys.stdout.buffer.write(("\n".join(out) + "\n").encode("utf-8") if out else b"")
-' 2>/dev/null
+' $sub 2>/dev/null
 }
 
 # This session's own source writes (outside .aid/), parsed from the transcript at most once per Stop.
@@ -385,12 +414,20 @@ _load_own_edits() {
   raw=$(_edited_this_session); rc=$?
   # Non-zero = the transcript (or Python) was not readable: this session's writes are UNKNOWN, not none.
   own_edits_unknown=""; [ "$rc" -ne 0 ] && own_edits_unknown=1
+  # Cut off by the time budget (enforce_order only): say so, never pass in silence (A-20). With no git the
+  # changed-file list comes from this read, so the type, lint and freshness checks had nothing to check.
+  # 124 = cut off; 137 = the reader ignored the TERM and `timeout -k 2` had to KILL it. Only the bounded
+  # (enforce_order on) read is reported: in err mode the 3.1.2 reader and its output stay as they were.
+  if [ "${enforce_mode:-err}" = on ]; then
+    case "$rc" in 124|137) not_verified="$not_verified session-writes" ;; esac
+  fi
+  own_raw=$raw
   own_edits=$(printf '%s\n' "$raw" | grep -vE '^\.aid(/|$)' | grep -v '^$')
   own_edits_loaded=1
 }
 # Until _load_own_edits has run, this session's writes are unknown (fail closed: a run with no session
 # id stays checked even if a later edit calls _run_stale_why before the loader).
-own_edits=""; own_edits_unknown=1; own_edits_loaded=""
+own_edits=""; own_edits_unknown=1; own_edits_loaded=""; own_raw=""
 
 # ── 0c) T22 C7: a running pipeline task must not end a turn with steps missing. ──
 # The freshness check further down reads only mtimes, so ANY write to state.json (recording DEVELOP
@@ -479,7 +516,7 @@ _all_changed() {
   elif [ "${enforce_mode:-err}" = off ]; then
     _edited_this_session python   # legacy: the pre-T22 interpreter, see _edited_this_session
   else
-    _edited_this_session
+    printf '%s\n' "$own_raw"   # read once by _load_own_edits, called before the changed_* lists below
   fi \
   | grep -vE '/dist/|/node_modules/|/vendor/|/build/|/\.next/|/__pycache__/|/target/|/\.gradle/|/out/' \
   | grep -vE '^\.aid(/|$)' \
@@ -488,6 +525,7 @@ _all_changed() {
   #   source": counting them blocked turns on tsc/UI/freshness for files the user never wrote.
 }
 
+[ "$HAVE_GIT" = 1 ] || _load_own_edits   # no-op when already loaded, and in legacy
 changed_ts=$(_all_changed | grep -E '\.ts$'  | grep -vE '\.d\.ts$')
 changed_js=$(_all_changed | grep -E '\.js$'  | grep -vE '\.min\.js$')
 changed_py=$(_all_changed | grep -E '\.py$')

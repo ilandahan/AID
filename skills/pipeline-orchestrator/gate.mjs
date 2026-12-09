@@ -100,10 +100,11 @@ export const RECORD_RESULTS = {
   AR_ACCEPTANCE: ["PASS", "GAP", "ESCALATE"],
   TDD: ["PASS", "FAIL"], API_TESTS: ["PASS", "FAIL"], E2E_TESTS: ["PASS", "FAIL", "SKIPPED"],
   VISUAL_QA: ["SKIPPED"], CERTIFICATION: ["PASS"],
-  SELF_REVIEW: ["PASS", "FAIL", "DONE"], DESIGN_REVIEW: ["PASS", "FAIL", "DONE"],
+  // No FAIL: both have no fail branch (SKILL.md), so a FAIL would be a failure recorded with exit 0.
+  SELF_REVIEW: ["PASS", "DONE"], DESIGN_REVIEW: ["PASS", "DONE"],
   ...Object.fromEntries(Object.values(FIX_OF).map((f) => [f, ["DONE"]])),
 };
-const FAIL_COUNTER = { TDD: "test_fix", API_TESTS: "api_fix", E2E_TESTS: "e2e_fix" };
+export const FAIL_COUNTER = { TDD: "test_fix", API_TESTS: "api_fix", E2E_TESTS: "e2e_fix" };
 // AR_ACCEPTANCE GAPs count toward max_acceptance_rounds: the outer bound on GAP -> DEVELOP -> ... loops.
 // Not an inner counter, so a new DEVELOP keeps it (that is what makes it a bound).
 const GAP_COUNTER = { AR_ACCEPTANCE: "ar_acceptance_rounds" };
@@ -116,11 +117,56 @@ export const PLAIN_NAME = /^[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}$/;
 /** The task a row belongs to: the same expression recordDecision stamps rows with. */
 export const taskOf = (state) => state?.current_task_id ?? state?.task_id ?? null;
 
-/** Counters of THIS task: stamped with another task -> all 0. A missing stamp is the same task. */
+const warned = new Set();
+/** A corrupt-state warning is read on several paths of one call (iterationsFor, then switchCounters): say it once.
+ * The dedupe is process-wide: right for the CLI (one call per process); an in-process importer sees each message once. */
+const warnOnce = (msg) => { if (!warned.has(msg)) { warned.add(msg); console.error(msg); } };
+
+/** Parked counters of tasks that are not current, keyed by task id (null prototype: an id like "__proto__" is a plain key). */
+// ponytail: never pruned, one small object per task id ever started; drop certified tasks' sets if state.json size ever matters.
+function parkedOf(state) {
+  const p = state?.iterations_by_task;
+  const ok = p != null && typeof p === "object" && !Array.isArray(p);
+  if (p != null && !ok) {
+    // Not silent: falling back to {} drops every parked task's outer bounds (T22 C4), so say so.
+    warnOnce(`gate: iterations_by_task in state.json must be an object, got ${Array.isArray(p) ? "array" : typeof p} - parked task counters are lost`);
+  }
+  return Object.assign(Object.create(null), ok ? p : {});
+}
+
+/** One task's parked set. A non-object entry (a hand edit) is reported, then read as {}: its outer bounds are lost (T22 C4). */
+function parkedEntry(parked, task) {
+  if (task == null) return {}; // a task-less state owns no parked set; parked[null] would read task "null"
+  const e = parked[task];
+  if (e != null && (typeof e !== "object" || Array.isArray(e))) {
+    warnOnce(`gate: iterations_by_task[${JSON.stringify(task)}] in state.json must be an object, got ${Array.isArray(e) ? "array" : typeof e} - that task's counters are lost`);
+    return {};
+  }
+  return e ?? {};
+}
+
+/** Counters of THIS task: `iterations` when stamped with it (a missing stamp is the same task), else its parked set, else 0. */
 export function iterationsFor(state) {
   const it = state?.iterations && typeof state.iterations === "object" ? state.iterations : {};
   const stamp = state?.iterations_task_id;
-  return stamp != null && stamp !== taskOf(state) ? {} : it;
+  return stamp != null && stamp !== taskOf(state) ? parkedEntry(parkedOf(state), taskOf(state)) : it;
+}
+
+/** Make `iterations` the current task's: park the stamped owner's set, restore this task's (T22 C4: the outer bounds survive a task switch). */
+function switchCounters(state) {
+  const task = taskOf(state);
+  const owner = state.iterations_task_id;
+  if (owner == null || owner === task) return;
+  const parked = parkedOf(state);
+  const it = state.iterations;
+  const ok = it && typeof it === "object" && !Array.isArray(it);
+  // A hand-corrupted set is not parked as is, and like its siblings in parkedOf/parkedEntry the loss is said out loud.
+  if (!ok && it != null) warnOnce(`gate: iterations in state.json must be an object, got ${Array.isArray(it) ? "array" : typeof it} - task ${JSON.stringify(owner)}'s counters are lost`);
+  parked[owner] = ok ? it : {};
+  state.iterations = parkedEntry(parked, task);
+  if (task != null) delete parked[task];
+  state.iterations_by_task = parked;
+  state.iterations_task_id = task;
 }
 
 /** Gate-stamped, non-ERROR rows of this task from its latest DEVELOP (inclusive). No DEVELOP -> []. */
@@ -154,8 +200,10 @@ function chainIndex(rows) {
 }
 
 /**
- * Why `step` may not run now, or null. Only the immediate predecessor is checked: it was itself
- * checked when it was recorded. DEVELOP restarts the chain; steps outside ORDER are not checked.
+ * Why `step` may not run now, or null. The predecessor must count in chainIndex, which walks the whole
+ * chain from DEVELOP: a step counts only when every step before it counts and its own last row comes
+ * after theirs, so re-running an earlier step (a re-review after TEST_REVIEW) makes every later step run
+ * again. DEVELOP restarts the chain; steps outside ORDER are not checked.
  */
 export function orderViolation(state, step) {
   const i = ORDER.indexOf(step);
@@ -266,6 +314,10 @@ export function hasCriticalSecurity(scores) {
   return false;
 }
 
+/** A review's yes / no in every spelling its producers write (verdict, passed, can_proceed; see decide's PHASE_GATE note). */
+const saysPass = (r) => r?.passed === true || r?.verdict === "PASS" || r?.can_proceed === true;
+const saysFail = (r) => r?.passed === false || r?.verdict === "FAIL" || r?.can_proceed === false;
+
 /**
  * The whole gate, as a pure function. No I/O, so a test can cover every branch.
  *
@@ -290,8 +342,10 @@ export function decide({ step, scores, config, iterationsUsed = 0 }) {
   // back to DEVELOP — the gate inverting the decision it exists to protect. It went unnoticed because
   // the SKILL never told anyone to run the gate for this step, so the branch was only reachable by an
   // agent that invented the call. Accept what the producers actually write.
+  // A review that says both yes and no (can_proceed:true with verdict FAIL) is a FAIL under enforce_order, as it is
+  // in a merged dual review (judge R12): the gate must not fail open on its own contradiction. Legacy keeps pass-only.
   if (spec.threshold === null) {
-    const passed = scores?.passed === true || scores?.verdict === "PASS" || scores?.can_proceed === true;
+    const passed = saysPass(scores) && !(config?.enforce_order === true && saysFail(scores));
     if (passed) return { result: "PASS", exit: 0, why: `${step} passed`, cap, iterationsUsed };
     if (iterationsUsed >= cap) {
       return { result: "ESCALATE", exit: 2, cap, iterationsUsed,
@@ -322,7 +376,8 @@ export function decide({ step, scores, config, iterationsUsed = 0 }) {
   // T22 C5: a visual reviewer's verdict FAIL vetoes a passing number (SKILL.md, VISUAL_QA exit-code table), through the normal
   // below-threshold path so it ends in ESCALATE at the cap. VISUAL_QA only: CODE_REVIEW reviewers send
   // `verdict` with another meaning. Under enforce_order only, so old configs keep their behaviour.
-  const veto = step === "VISUAL_QA" && config?.enforce_order === true && scores?.verdict === "FAIL";
+  // saysFail: the one yes/no reader (3.1.3 judge R4), shared with the PHASE_GATE branch above and mergeReviews.
+  const veto = step === "VISUAL_QA" && config?.enforce_order === true && saysFail(scores);
   if (overall >= threshold && !veto) {
     return { result: "PASS", exit: 0, cap, iterationsUsed, overall, threshold,
       why: `${overall} >= ${threshold}` };
@@ -362,18 +417,24 @@ export function logLoopEvent(payload, root = process.cwd()) {
 
 /**
  * T22: `--record DEVELOP --task <id> [--session <sid>]` starts a task. The gate, not a hand edit, sets
- * current_task_id and session_id. Another task id starts from zero counters (stamped with the new id),
- * which also clears counters left by a pre-3.1.2 state.json that carried no stamp.
+ * current_task_id and session_id. A new task id starts at 0; a task resumed by id gets its own counters
+ * back (recordDecision's switchCounters parks and restores them in iterations_by_task). Unstamped
+ * pre-3.1.2 counters belong to the task the state names, or to nobody when it names none.
  * @param {object} state  the state.json object, changed in place
  * @param {{task: string, session?: string|null}} start
  */
 function startTask(state, { task, session }) {
-  const otherTask = state.current_task_id !== task;
-  if (otherTask) {
-    state.iterations = {};
-    state.iterations_task_id = task;
+  // Unstamped counters (pre-3.1.2) belong to the task the state names; with none named they are nobody's,
+  // and the starting task takes back its own parked set, if it has one.
+  if (state.iterations_task_id == null) {
+    if (taskOf(state) == null) {
+      const parked = parkedOf(state);
+      state.iterations = parkedEntry(parked, task);
+      if (task in parked) { delete parked[task]; state.iterations_by_task = parked; }
+    }
+    state.iterations_task_id = taskOf(state) ?? task;
   }
-  state.current_task_id = task;
+  state.current_task_id = task; // recordDecision's switchCounters parks the old task's counters
   // A task (re)started without --session must not keep an older session id: the Stop hook would read
   // the run as "another session's" and skip the order check for the session doing the work (a task
   // resumed after /clear or the next day records DEVELOP without the new id).
@@ -405,7 +466,13 @@ function applyTransitions(state, { step, decision, enforced, task, counter }) {
   }
   // An ERROR row (unusable input, e.g. `--step CODE_REVIEW --scores '{}'`) is not an event of the run: the
   // order window reads it as "has not run", so it must not re-open a certified run or change its status.
-  if (enforced && decision.result !== "ERROR") {
+  // A step outside the chain (BRIEF_SCOPE, DESIGN_REVIEW, SELF_REVIEW) runs before or beside a task's
+  // DEVELOP, so it leaves a COMPLETED (certified) run as it is: an ESCALATE there opens ESCALATION.json but keeps
+  // pipeline_status "completed", and the open file (not the status) is what the gate and the Stop hook refuse on
+  // (hooks/dev-pipeline-gate.sh step 0b). On a running or escalated run it still moves current_step and status:
+  // a mid-run BRIEF_SCOPE abort must stop the run.
+  const movesRun = ORDER.includes(step) || step.startsWith("FIX_") || state.pipeline_status !== "completed";
+  if (enforced && decision.result !== "ERROR" && movesRun) {
     if (step === "PHASE_GATE" && (decision.result === "PASS" || decision.result === "RESOLVED_ACCEPT")) Object.assign(state.iterations, { api_fix: 0, e2e_fix: 0 });
     const next = nextStep(step, decision.result);
     if (next) state.current_step = next;
@@ -470,12 +537,10 @@ export function recordDecision(root, { step, decision, scores, review = null, co
         state.last_review_result.result = "ESCALATE";
       }
     }
-    // T22 C4: counters stamped with another task start this task at 0 (a missing stamp = same task).
+    // T22 C4: `iterations` becomes this task's own set: its parked counters when it ran before, else 0
+    // (a missing stamp = same task).
     const task = taskOf(state);
-    if (state.iterations_task_id != null && state.iterations_task_id !== task) {
-      state.iterations = {};
-      state.iterations_task_id = task;
-    }
+    switchCounters(state);
     const counter = STEP_CONFIG[step]?.counter ?? FAIL_COUNTER[step] ?? GAP_COUNTER[step];
     state.iterations ??= {};
     if ((decision.result === "FIX" || decision.result === "FAIL" || decision.result === "GAP") && counter) {
@@ -992,30 +1057,64 @@ const severityRank = (sev) => {
  *
  * MERGED IN CODE, NOT IN THE ORCHESTRATOR'S JUDGEMENT. The orchestrator is the party that wants to
  * advance; asking it to arbitrate two disagreeing reviews is asking the interested party to rule.
+ *
+ * VERDICT (enforce_order only, `carryVerdict`): PASS only when both reviewers say PASS, FAIL when either
+ * says FAIL. A reviewer with no number is absent (the solo path keeps the other's result, e.g. a dead
+ * reviewer's `{}`) unless it says FAIL, which still vetoes. `carryVerdict` defaults to false, the legacy
+ * (pre-T22) merge: an importer that forgets the option gets the behaviour that changes no legacy decision.
+ *
+ * @param {object[]} reviews  the two reviewers' score objects (either may be null, {} or verdict-only)
+ * @param {{carryVerdict?: boolean}} [opts]  carryVerdict true = the enforce_order merge (verdict carried);
+ *   default false = the legacy merge. 3.1.2's mergeReviews took no options and always carried the verdict.
  */
-export function mergeReviews(reviews) {
-  const present = (Array.isArray(reviews) ? reviews : []).filter(
-    (r) => r && typeof r === "object" && typeof r.overall === "number" && Number.isFinite(r.overall),
-  );
+export function mergeReviews(reviews, { carryVerdict = false } = {}) {
+  // A review that sent an `overall` it could not make a number of ({overall:"9"}, {overall:null}) did answer: it is
+  // present and silent, so under carryVerdict it can never stand in for a PASS (only a review with no number is absent).
+  // It is silent only when it also gives no verdict: one that says PASS or FAIL beside an unreadable number has
+  // answered, and its own verdict counts (DESIGN fix-23/26: a present reviewer must say PASS itself).
+  const list = Array.isArray(reviews) ? reviews : [];
+  const hasNumber = (r) => r && typeof r === "object" && typeof r.overall === "number" && Number.isFinite(r.overall);
+  const badNumber = (r) => r && typeof r === "object" && "overall" in r && !hasNumber(r);
+  const silentNumber = carryVerdict && list.some((r) => badNumber(r) && !saysPass(r) && !saysFail(r));
+  const present = list.filter(hasNumber);
 
   if (present.length === 0) {
     // Same principle as a missing score in decide(): a review that produced nothing has not scored
-    // badly, it has not run. Never average against a phantom.
-    return { overall: undefined, reviewers_used: 0, reviewers: [], spread: null, findings: [],
+    // badly, it has not run. Never average against a phantom. A pass/fail step (PHASE_GATE) needs no
+    // number, so with carryVerdict verdict-only reviews merge by the same rule as numbered ones: FAIL when
+    // either says FAIL, PASS when every reviewer that answered says PASS (one that said nothing is absent).
+    // A scored step still reads the missing overall as ERROR in decide(), whatever verdict is carried.
+    const answered = list.filter((r) => saysPass(r) || saysFail(r));
+    const carried = !carryVerdict || answered.length === 0 ? null
+      : answered.some(saysFail) ? { verdict: "FAIL", passed: false, can_proceed: false }
+      : silentNumber ? null : { verdict: "PASS" };
+    return { ...carried, overall: undefined, reviewers_used: carried ? answered.length : 0, reviewers: [], spread: null, findings: [],
       critical_security: false, cap: null,
-      merge_note: "no reviewer produced a score — this is ERROR, not a low score" };
+      merge_note: carried ? `no reviewer produced a score — merged by verdict only: ${carried.verdict}`
+        : carryVerdict && answered.length && silentNumber
+          ? "no readable score; a reviewer sent a number the gate cannot read, so it is present and silent: no PASS is carried"
+          : "no reviewer produced a score — this is ERROR, not a low score" };
   }
 
   if (present.length === 1) {
     const only = present[0];
     // T22 C5: a reviewer with a FAIL verdict but no number still vetoes; dropping it would lose the veto.
-    const anyFail = reviews.some((r) => r?.verdict === "FAIL");
+    const anyFail = carryVerdict && reviews.some(saysFail);
     const soloCap = minCap(capFromFindings(collectFindings(only)), capFromSummary(only));
-    return { ...only, ...(anyFail ? { verdict: "FAIL" } : {}), overall: Math.min(only.overall, soloCap ?? 10), reviewers_used: 1,
+    // The veto also clears every pass spelling saysPass reads, so the merged object never says yes and no at once
+    // (decide's own saysFail check already rules FAIL; this keeps the returned scores self-consistent for any reader).
+    // A silent second number removes the pass spellings outright (not set to undefined), so `"verdict" in merged` is false too.
+    const base = { ...only };
+    if (silentNumber && !anyFail) { delete base.verdict; delete base.passed; delete base.can_proceed; }
+    return { ...base, ...(anyFail ? { verdict: "FAIL", passed: false, can_proceed: false } : {}), overall: Math.min(only.overall, soloCap ?? 10), reviewers_used: 1,
       reviewers: [{ overall: only.overall }], spread: null,
       findings: collectFindings(only), critical_security: hasCriticalSecurity(only),
       cap: soloCap,
-      merge_note: "one reviewer only — used as-is, never averaged against a phantom" };
+      // The note names the rule that decided: an unreadable second number removes the PASS, and saying "used as-is"
+      // there would leave the agent with an unexplained FIX.
+      merge_note: silentNumber && !anyFail
+        ? "one reviewer scored; the other sent a number the gate cannot read, so it is present and silent: no PASS is carried"
+        : "one reviewer only — used as-is, never averaged against a phantom" };
   }
 
   const [a, b] = present;
@@ -1048,11 +1147,11 @@ export function mergeReviews(reviews) {
 
   // T22 C5: a verdict survives the merge, FAIL if either reviewer says FAIL, else a dual VISUAL_QA
   // round would escape the verdict veto.
-  const verdict = a.verdict === "FAIL" || b.verdict === "FAIL" ? "FAIL" : a.verdict ?? b.verdict;
+  const verdict = saysFail(a) || saysFail(b) ? "FAIL" : saysPass(a) && saysPass(b) ? "PASS" : undefined;
 
   return {
     ...dims,
-    ...(verdict !== undefined ? { verdict } : {}),
+    ...(carryVerdict && verdict !== undefined ? { verdict } : {}),
     overall,
     cap,
     critical_security: hasCriticalSecurity(a) || hasCriticalSecurity(b),
@@ -1316,28 +1415,6 @@ function main() {
     process.exit(3);
   }
 
-  // C5: a second independent review of the same diff. Merged HERE, in code, rather than by the
-  // orchestrator: the orchestrator is the party that wants to advance, so asking it to arbitrate two
-  // disagreeing reviews is asking the interested party to rule. It must pass both verbatim and must
-  // not show one reviewer's output to the other.
-  const rawScoresB = arg("scores-b");
-  if (rawScoresB !== undefined) {
-    let scoresB;
-    try {
-      scoresB = JSON.parse(rawScoresB);
-    } catch (err) {
-      console.error(`gate: --scores-b is not JSON: ${err.message}`);
-      process.exit(3);
-    }
-    const merged = mergeReviews([scores, scoresB]);
-    console.log(
-      `gate: merged ${merged.reviewers_used} reviewer(s)` +
-        (merged.spread === null ? "" : `, spread ${merged.spread}`) +
-        ` — ${merged.merge_note}`,
-    );
-    scores = merged;
-  }
-
   const configPath = join(root, ".aid/pipeline/config.json");
   const statePath = join(root, ".aid/pipeline/state.json");
   if (!existsSync(configPath)) {
@@ -1376,6 +1453,38 @@ function main() {
     refuseIfNotActive(root, state, step);
     refuseIfOutOfOrder(state, step);
   }
+  // C5: a second independent review of the same diff. Merged HERE, in code, rather than by the
+  // orchestrator: the orchestrator is the party that wants to advance, so asking it to arbitrate two
+  // disagreeing reviews is asking the interested party to rule. It must pass both verbatim and must
+  // not show one reviewer's output to the other.
+  const rawScoresB = arg("scores-b");
+  if (rawScoresB !== undefined) {
+    let scoresB;
+    try {
+      scoresB = JSON.parse(rawScoresB);
+    } catch (err) {
+      console.error(`gate: --scores-b is not JSON: ${err.message}`);
+      process.exit(3);
+    }
+    // T22 C5: the merged verdict exists for enforce_order only (the VISUAL_QA veto is enforced-only, and a
+    // carried verdict PASS changed legacy PHASE_GATE decisions, no waiver row). Legacy merges as pre-T22.
+    const merged = mergeReviews([scores, scoresB], { carryVerdict: enforced });
+    console.log(
+      `gate: merged ${merged.reviewers_used} reviewer(s)` +
+        (merged.spread === null ? "" : `, spread ${merged.spread}`) +
+        ` — ${merged.merge_note}`,
+    );
+    // Legacy merges carry no verdict, so a dual PHASE_GATE can never pass there (pre-T22 behaviour, kept). Say so,
+    // or an agent loops to the re-examine cap on an exit 1 that gives no reason. Output only: the decision is unchanged.
+    // Only when the merge did not pass: a lone survivor's own PASS (a dead {} second reviewer) still passes there.
+    if (!enforced && step === "PHASE_GATE" && !saysPass(merged)) {
+      console.error(
+        "gate: without enforce_order a dual PHASE_GATE carries no merged verdict and cannot pass" +
+          " - run PHASE_GATE with one reviewer (SKILL.md, changes for projects without enforce_order)",
+      );
+    }
+    scores = merged;
+  }
   const counter = STEP_CONFIG[step]?.counter;
   const iterationsUsed = Number(iterationsFor(state)?.[counter] ?? 0);
 
@@ -1399,8 +1508,6 @@ function main() {
     if (!recorded) {
       console.error("gate: could not write state.json - no step_history row for this decision; " +
         "the next step will be refused as out of order");
-      // Enforced, a lost row is never reported as a pass: exit 3 like --record (the ledger is already charged).
-      if (enforced) process.exit(3);
     }
     // T21: the $ brake, in code. total = max(ledger, state.cost), the same total recordDecision used
     // to write ESCALATE into state.json (T21 fix-2); recomputed here so a failed state write still
@@ -1415,6 +1522,9 @@ function main() {
         console.log(`gate: cost warning: $${total.toFixed(2)} >= warn $${lim.warn} (brake at $${lim.max})`);
       }
     }
+    // Enforced, a lost row is never reported as a pass: exit 3 like --record (the ledger is already charged).
+    // After the brake, so spend over the limit still opens the escalation that stops the next charge.
+    if (!recorded && enforced && !costBrake) process.exit(3);
   } else if (review) {
     // T21 audit: a dry run charges and writes nothing, but must not report PASS past the brake.
     const sc = state?.cost?.estimated_cost_usd;
@@ -1662,15 +1772,16 @@ function parseTaskStart(step) {
 
 /**
  * Starting another task while the current one is running and unfinished: name what the old task never
- * recorded, so the switch is visible (stdout, which the agent reads; the start still goes ahead, the
- * user may have rescoped).
+ * recorded, so the switch is visible (the start still goes ahead, the user may have rescoped).
+ * @returns {string|undefined} the warning; recordStep prints it to stdout (which the agent reads) only
+ *   after the start is written, so a refused, failed or dry-run switch announces nothing.
  */
-function warnIfTaskSwitchLeavesGaps(root, state, start, enforced) {
-  if (!enforced || !start || !state.current_task_id || start.task === state.current_task_id) return;
+function taskSwitchWarning(root, state, start, enforced) {
+  if (!enforced || !start || !taskOf(state) || start.task === taskOf(state)) return;
   if (state.pipeline_status !== "running") return;
   const missing = incompleteItems(root, state, ORDER.length).filter((m) => ORDER.includes(m));
   if (missing.length && orderWindow(state).length) {
-    console.log(`gate: WARNING: task ${state.current_task_id} is left unfinished (missing ${missing.join(", ")}); starting ${start.task}.`);
+    return `gate: WARNING: task ${taskOf(state)} is left unfinished (missing ${missing.join(", ")}); starting ${start.task}.`;
   }
 }
 
@@ -1688,8 +1799,7 @@ function recordStep(root) {
   const start = parseTaskStart(step);
   const { config, state } = loadForRecord(root);
   const enforced = enforcedOf(config);
-  warnIfTaskSwitchLeavesGaps(root, state, start, enforced);
-  if (step === "DEVELOP" && !state.current_task_id && !start) {
+  if (step === "DEVELOP" && !taskOf(state) && !start) {
     console.error("gate: --record DEVELOP needs a task: pass --task <id> (or current_task_id in state.json); " +
       "every order check and the brief path depend on it");
     process.exit(3);
@@ -1706,12 +1816,14 @@ function recordStep(root) {
       process.exit(3);
     }
   }
+  const switchWarning = taskSwitchWarning(root, state, start, enforced); // printed only once the start is written
   const d = decisionFor(step, result, config, state, reason);
   if (!has("dry-run")) {
     if (!recordDecision(root, { step, decision: d, scores: {}, enforced, reason, start })) {
       console.error("gate: could not write state.json — nothing was recorded");
       process.exit(3);
     }
+    if (switchWarning) console.log(switchWarning);
     if (d.result === "ESCALATE") openStepEscalation(root, { step, d, scores: {}, enforced });
   }
   console.log(`gate: ${step} → ${d.result} (${d.why})`);

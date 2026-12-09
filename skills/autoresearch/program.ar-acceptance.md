@@ -206,7 +206,8 @@ If `R == {{MAX_ACCEPTANCE_ROUNDS}}` and the DONE check still fails:
 This is an **outer** loop over the pipeline. Termination is guaranteed by the
 **conjunction** of:
 - the **round cap** `{{MAX_ACCEPTANCE_ROUNDS}}` here (the outer bound), AND
-- each inner pass's own caps (CODE_REVIEW ≤ 2, TDD ≤ 2, AR_DESIGN / AR_FUNCTION
+- each inner pass's own caps (CODE_REVIEW and TDD: `max_iterations.code_review` and
+  `max_iterations.test_fix` in `.aid/pipeline/config.json`, counted by gate.mjs; AR_DESIGN / AR_FUNCTION
   `max_iterations` + `max_consecutive_reverts`), AND
 - the existing pipeline cost brake `cost_limits.max_per_run_usd`.
 

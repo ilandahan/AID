@@ -114,18 +114,42 @@ API_TESTS     E2E_TESTS
 10. The step order starts at the first `--record DEVELOP`: until then the Stop hook only blocks when THIS session wrote source (a task that never started), never for a read-only turn.
 11. A hand-written `pipeline_status: "aborted"` is not checked by the Stop hook (the gate writes it only after the user's abort; a hand-written "escalated" with nothing open IS checked).
 12. `--record DEVELOP --task <new>` while the current task is unfinished starts the new task with a warning naming the old task's missing steps; it is not refused.
+    - The warning prints only once the start is written (never on `--dry-run` or a failed write).
+    - Each task keeps its own round counters: a new task starts at 0, and a task resumed with `--record DEVELOP --task <old>` gets its earlier counts back, so its outer caps still hold.
+    - Only the inner counters (`code_review`, `test_fix`, `test_review`, `ar_design`) restart at every DEVELOP, as always.
 13. After a task is certified (status "completed" stamped by gate.mjs), the Stop hook does not block new source written without a new `--record DEVELOP --task`; the plan-execution prompt starts the task before any code is written, so this needs an agent that ignores it.
-14. The "never started" block (10) and the own-edits rule (15) read this session's writes from the transcript with Python (as AID's own SessionStart hook does); `python` is tried first, then `python3` (a `python` that does not run, such as the Windows Store alias, counts as absent); with neither, or an unreadable transcript, the "never started" block does not fire and another session's run stays exempt, while a run with no session id stays checked (15: unknown writes are not "none").
+14. The "never started" block (10) and the own-edits rule (15) read this session's writes from the transcript (with `enforce_order` also its subagents' transcripts, inside the time budget; see 20) with Python (as AID's own SessionStart hook does); `python` is tried first, then `python3` (a `python` that does not run, such as the Windows Store alias, counts as absent); with neither, or an unreadable transcript, the "never started" block does not fire and another session's run stays exempt, while a run with no session id stays checked (15: unknown writes are not "none").
 15. A running task that carries another session's id is not checked while THIS session wrote no source outside `.aid/`; once this session writes source it is checked like its own (still exempt when untouched for 6 h). So a second session working at the same time in the same project that writes source is also held to the running task's missing steps: pause the run (limit 6) to work alongside it. A task resumed with `--record DEVELOP --task <id>` and no `--session` drops the old session id; a run with no session id is treated like another session's run: not checked while this session wrote no source, checked once it does. Pass `--session` when you have it (the Stop hook's own suggested command includes it). "Source" here means any file this session wrote outside `.aid/` with the Write, Edit or NotebookEdit tool, documentation included; a file written through Bash (`sed -i`, a heredoc) is not seen, so such a session stays exempt. A corrupt `state.json` is never exempt (it reads as no session id, but is checked and fails closed), and a run with no session id is exempt only when this session's transcript was readable (an unreadable one, or no Python, means unknown writes, so the run stays checked; another session's run keeps its older exemption there, see 14). A Stop payload with no `session_id` gets neither exemption, so a read-only session is then checked too; Claude Code always sends the id. The same session resuming a run untouched for 6 h without a new DEVELOP is still treated as stale. All of this applies only with `enforce_order: true`; without it (no config.json, the key absent, or `false`) the Stop hook keeps the pre-T22 rule (another session's run is always exempt, a run with no session id is checked). The hook reads the flag the way gate.mjs does (a JSON parse of the project config.json, with node, or with python on a host without node); a config gate.mjs cannot judge (unparsable, non-boolean, a directory) gets these rules, so it reaches gate.mjs and fails closed (limit 8). On a host with neither node nor a working python the hook reads the flag by a text match (on only for a literal `"enforce_order": true`, which a text match finds even when it is nested inside another object), so a legacy project stays silent there as before T22; the order check cannot run on such a host (gate.mjs needs node), and a config the text match cannot judge reads as off there.
 16. In a project whose AID phase is 5, every running task's missing steps become a notice, never a block (the Phase 5 notify-only rule); the gate's own order refusals still apply, so a false CERTIFICATION stays impossible.
 17. The 6 h stale rule reads mtimes with GNU `stat -c` (Linux, Git Bash); where that is missing (macOS) a run is never stale, so the hook blocks more, never less.
 18. These are checks for a cooperating agent (a C control, `docs/SECURITY-MODEL.md`): hand-forged rows that copy the gate's stamp are out of scope.
+19. With `enforce_order`, dual review is not yet required. How the second review (`--scores-b`) counts, by what it holds:
+
+    | The second review holds | It counts as | Merged verdict with `enforce_order` |
+    |---|---|---|
+    | nothing (`{}`, a reviewer that died) | absent | the first review decides alone |
+    | a FAIL in any form (`verdict: "FAIL"`, `passed: false`, `can_proceed: false`), with or without a number | present | FAIL (veto) |
+    | a PASS (any form), with or without a readable number | present | PASS only if the first review says PASS too |
+    | a readable `overall` and no verdict | present, silent | no PASS |
+    | an `overall` the gate cannot read (`"9"`, `null`) and no verdict | present, silent | no PASS |
+
+    The comparison is exact: `"fail"` is not a FAIL. PHASE_GATE takes no number, so two verdict-only reviews merge by the same table. The second review makes only the verdict stricter: the `overall` is still the mean of the two readable numbers, so a high second score can lift a borderline first one ("two clean reviews merge to the mean and pass" in `gate.test.mjs`). Without `enforce_order` the merge adds no verdict of its own, as before T22 (a lone reviewer's own verdict passes through).
+20. With `enforce_order`, this session's writes include its subagents' (the `subagents/` transcripts under this session's own transcript name, never another session's), and the transcript read runs inside the hook's shared time budget. A read cut off by the budget makes the writes unknown and is reported as NOT VERIFIED (`session-writes`). Unknown writes never exempt an unbound run, but with the budget spent the order check itself is reported NOT VERIFIED and the Stop is allowed; a run bound to another session stays exempt as for any unreadable transcript (14). In a project with no git, the changed-file list for the type, lint and freshness checks comes from the same read, so a cut-off read leaves it empty and those checks find nothing to check (fail open, accepted, but reported as above; fixing it is its own task). A subagent transcript that cannot be opened (removed mid-read) is skipped; the parent transcript stays strict. Without a `timeout` binary the hook's watchdog only sends TERM (as for every bounded check since T22), so a reader that ignores TERM runs until Claude Code's own hook timeout.
 
 **Also changed for projects WITHOUT `enforce_order` (deliberate, owner-approved in T22).** These fixes apply to every project (the first three to the user's resolve command, the last to every gate.mjs mode); each is pinned by a legacy-mode test in `gate.test.mjs`:
 - Resolving an escalation that is already resolved exits 3 ("nothing open to resolve"). Before it exited 0, and on a cost brake it reset the spend ledger again, a way around the $ limit.
 - A missing or unreadable `config.json` refuses the resolve (exit 3, the escalation stays open): restore or fix the config, then resolve.
 - A corrupt `ESCALATION.json` (unparseable, or valid JSON that is not an object: `null`, `[]`, a string) is closed by the resolve (exit 0, `corrupt: true`, no step row), and a `state.json` left at `pipeline_status: "escalated"` is set back to `running`. Before, the resolve crashed on it and never wrote `state.json`. A file the gate can neither read nor overwrite (a directory, no permissions) is not closed: that is an internal error (exit 3, next item); fix the file by hand, then resolve.
 - In every gate.mjs mode, an unexpected internal error exits 3 with the error message (set `AID_GATE_DEBUG` for the stack). Before, it exited 1.
+
+3.1.3 adds two more for every project, each pinned by a legacy-mode test in `gate.test.mjs` (the last two bullets are notes, not changes to a gate decision):
+- A FAIL result for SELF_REVIEW or DESIGN_REVIEW is refused (exit 3, nothing written; the steps accept PASS or DONE): neither step has a fail branch, so the failed review was recorded as a success exit before. Record the review's real outcome through its fix loop instead ("3.1.3 U3").
+- Round counters are kept per task in `iterations_by_task` ("3.1.3 U1"):
+  - A task resumed with `--record DEVELOP --task <id>`, or by setting `current_task_id` by hand and running `--step`, gets its own earlier counts back; a new task starts at 0.
+  - The hand switch needs the state to carry an `iterations_task_id` stamp (any `--record DEVELOP` writes one); a state that was only ever driven by `--step` keeps one shared counter set, as before.
+  - Before, one counter set served the whole project, so switching tasks reset the outer caps.
+- Unchanged from before T22, and easy to trip on: without `enforce_order` a dual review carries no merged verdict, so a dual PHASE_GATE (`--scores-b` on PHASE_GATE) never passes. Run PHASE_GATE with one reviewer there; the gate prints a notice when it sees one.
+- For code that imports `gate.mjs`: `mergeReviews(reviews)` with no options is now the legacy merge (`carryVerdict` defaults to false, no merged verdict). 3.1.2's `mergeReviews` always carried the verdict; pass `{ carryVerdict: true }` for that (the enforce_order merge). The gate itself passes the option, so no CLI decision changed.
 
 The Stop hook (`hooks/dev-pipeline-gate.sh`) has these fixes for every project too, each pinned by a test in `testing/e2e/test_t22_stop_gate.py`:
 - The brief-tamper warning watches the current task's `brief.md` (`current_task_id`). Before, it watched whichever task folder sorted first, so an edit to the live brief went unnoticed.
@@ -719,8 +743,8 @@ Act on the EXIT CODE, never on your own reading of the number:
 | 2 | ESCALATE | **STOP.** The gate wrote `.aid/pipeline/ESCALATION.json`. Present the decision to the user and wait. Do NOT resolve it yourself, do NOT advance, do NOT log a PASS |
 | 3 | ERROR | refused, nothing recorded: bad/missing score or config, or (with `enforce_order`) the step is out of order — fix the input; NEVER treat it as a pass |
 
-A `verdict: "FAIL"` with a passing number is still a FAIL: send it to FIX_VISUAL regardless of the exit
-code. The number is what the gate bounds; the verdict is the reviewer's own veto.
+A "no" from the reviewer (`verdict: "FAIL"`, `passed: false` or `can_proceed: false`) with a passing number is
+still a FAIL: send it to FIX_VISUAL regardless of the exit code (with `enforce_order` the gate exits 1 for it). The number is what the gate bounds; the verdict is the reviewer's own veto.
 The threshold is `config.thresholds.visual_qa_pass` and the cap is `config.max_iterations.visual_qa`.
 The gate increments `iterations.visual_qa` on every FIX, so the cap is reached and the step escalates.
 Never touch that counter yourself.
@@ -795,7 +819,8 @@ node "${CLAUDE_PLUGIN_ROOT}/skills/pipeline-orchestrator/gate.mjs" \
 ```
 
 PHASE_GATE is **pass/fail, not scored** — it has no threshold and no mark to beat. The gate accepts
-`{"verdict":"PASS"}`, `{"can_proceed":true}` or `{"passed":true}`; anything else is a fail.
+`{"verdict":"PASS"}`, `{"can_proceed":true}` or `{"passed":true}`; anything else is a fail. With `enforce_order`, a
+review that says yes and no at once (`can_proceed: true` beside `verdict: "FAIL"`) is a fail too.
 
 Act on the EXIT CODE:
 

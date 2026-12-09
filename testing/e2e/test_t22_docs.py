@@ -53,7 +53,8 @@ pytestmark = pytest.mark.skipif(shutil.which('node') is None, reason='needs node
 def gate():
     url = 'file:///' + GATE.replace('\\', '/').lstrip('/')
     js = (f'import({json.dumps(url)}).then(m => process.stdout.write(JSON.stringify('
-          '{order: m.ORDER, record: m.RECORD_RESULTS})))')
+          '{order: m.ORDER, record: m.RECORD_RESULTS, counter: {...Object.fromEntries('
+          'Object.entries(m.STEP_CONFIG).map(([s, c]) => [s, c.counter])), ...m.FAIL_COUNTER}})))')
     r = subprocess.run(['node', '--input-type=module', '-e', js], capture_output=True, text=True, timeout=60)
     assert r.returncode == 0, r.stderr
     return json.loads(r.stdout)
@@ -159,5 +160,57 @@ def test_kickoff_prompt_takes_its_round_caps_from_config(gate, tmp_path):
     ctx = json.loads(_plan(project).stdout)['hookSpecificOutput']['additionalContext']
     assert 'max_iterations' in ctx, ctx[:300]
     assert ' -> '.join(gate['order']) in ctx, 'the kickoff chain is not the whole ORDER'
-    caps = re.findall(r'(?:<=|≤|\(\s*<)\s*\d+|\b(?:up to|at most|max(?:imum)?)\s+\d+\s+(?:round|cycle|time)', ctx)
+    caps = [m.group(0) for m in CAP.finditer(ctx)]
     assert not caps, f'literal round caps in the kickoff prompt: {caps}'
+
+
+# A round cap written as a number: "<= 2", "≤ 2", "max 5", "at most 5", "up to 5", "cap 5", "limited to 5",
+# "5 rounds", "five cycles", "3 re-examines". A count of other things ("(1 surface)", "(2)") is not a cap,
+# and neither is a bare "limit N": SKILL.md cites its Known limits as "(limit 6)".
+_WORDS = {'one': 1, 'two': 2, 'three': 3, 'four': 4, 'five': 5, 'six': 6, 'seven': 7, 'eight': 8, 'nine': 9, 'ten': 10}
+_NUM = r'(\d+|' + '|'.join(_WORDS) + r')'
+CAP = re.compile(r'(?:<=|≤|\(\s*<|\b(?:max(?:imum)?|at most|up to|cap(?:ped)?(?:\s+at)?|limited\s+to)\b[\s:=]*)\s*'
+                 + _NUM + r'\b|\b' + _NUM + r'(?:\s+|-)(?:rounds?|cycles?|times|iterations?|attempts?|tries|re-?examin\w*)\b', re.I)
+
+
+def _cap_value(num):
+    return int(num) if num.isdigit() else _WORDS[num.lower()]
+
+
+def test_cap_matcher_reads_cap_phrases_not_other_counts():
+    """WHY: the cap check once missed "5 rounds" because its pattern was fitted to one sentence; a check that
+    cannot see the phrasing an author actually uses passes while the doc drifts."""
+    for text in ['CODE_REVIEW runs 5 rounds at most.', 'CODE_REVIEW: max 5.', 'up to 5 iterations', 'at most 5 attempts',
+                 'cap 5', 'TDD = max 5', 'five rounds', 'TDD ≤ 2', '(<= 2)', 'limited to 5',
+                 'a two-round cap', 'TDD: 5-round limit']:
+        assert CAP.search(text), text
+    for text in ['(1 surface)', '(2)', 'ORDER: DEVELOP -> CODE_REVIEW', 'Phase 5 QA', 'CODE_REVIEW (limit 6)']:
+        assert not CAP.search(text), text
+
+
+def test_documented_round_caps_match_config(gate):
+    """WHY: program.ar-acceptance.md said "CODE_REVIEW ≤ 2, TDD ≤ 2" while config max_iterations was 5, so the
+    termination argument an agent reads was not the one gate.mjs enforces. Every cap written after a counted
+    step name must equal that step's config value; the step-to-counter map comes from gate.mjs itself. The docs
+    describe the shipped defaults, so caps are checked against config.default.json, not a project's config.json."""
+    with open(os.path.join(REPO, 'skills', 'pipeline-orchestrator', 'config.default.json'), encoding='utf-8') as fh:
+        limits = json.load(fh)['max_iterations']
+    # A lost FAIL_COUNTER export spreads as {} and silently drops these steps from the check: fail closed.
+    assert {'TDD', 'API_TESTS', 'E2E_TESTS'} <= set(gate['counter']), gate['counter']
+    checked = 0
+    step = re.compile(r'\b(' + '|'.join(gate['counter']) + r')\b')
+    drift = []
+    for rel, n, line in _lines():
+        for m in CAP.finditer(line):
+            named = list(step.finditer(line[:m.start()]))
+            if not named:
+                continue
+            name = named[-1].group(1)
+            want = limits.get(gate['counter'][name])
+            if want is None:
+                continue
+            checked += 1
+            if _cap_value(m.group(1) or m.group(2)) != want:
+                drift.append(f'{rel}:{n}: {name} {m.group(0)!r} but max_iterations.{gate["counter"][name]} = {want}')
+    assert not drift, '\n'.join(drift)
+    assert checked, 'no documented cap was checked: the matcher or the step map matches nothing'
