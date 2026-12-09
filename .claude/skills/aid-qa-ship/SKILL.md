@@ -5,6 +5,24 @@ description: AID Phase 5 - QA and Release. Use for validating implementations, a
 
 # QA & Ship Phase Skill
 
+## Automated Pipeline — Phase 5
+
+When Phase 5 begins (auto-advanced from Phase 4 pipeline), the **dev-pipeline** continues:
+
+```
+API_TESTS → [fix loop] → E2E_TESTS → [fix loop] → CERTIFICATION
+```
+
+1. Read `.aid/pipeline/state.json` — resume from `current_step`
+2. Follow `.claude/skills/dev-pipeline/SKILL.md` for the QA loop
+3. Pipeline runs API/integration tests, then Playwright E2E tests
+4. On CERTIFICATION pass → `pipeline_status: "certified"`, all done
+5. On escalation → stop and present to human
+
+See: `.claude/skills/dev-pipeline/SKILL.md` for full spec.
+
+---
+
 ## Phase Overview
 
 Purpose: Validate implementation meets requirements, ensure production readiness, ship with confidence.

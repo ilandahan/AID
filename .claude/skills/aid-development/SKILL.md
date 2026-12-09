@@ -5,20 +5,29 @@ description: AID Phase 4 - Development phase. Use for implementing features, TDD
 
 # Development Phase Skill
 
-## MANDATORY: QA Gate After EVERY Task
+## MANDATORY: Automated Pipeline After EVERY Task
 
-**Iron Rule:** Task complete → Spawn QA → Wait for result → PASS? Next task : Fix
+**Iron Rule:** Task complete → Pipeline takes over → Loop until clean → Auto-advance to QA
+
+When you finish implementing a task, the **dev-pipeline** activates automatically:
 
 ```
-Task(
-  subagent_type="general-purpose",
-  prompt="You are a QA Validator. Read .aid/qa/{TASK-ID}.yaml and review modified files. Return JSON with verdict: PASS or FAIL.",
-  description="QA validation for {TASK-ID}"
-)
+DEVELOP → CODE_REVIEW → [fix loop] → TDD → [fix loop] → TEST_REVIEW → [fix loop] → PHASE_GATE
 ```
 
-- PASS → Proceed to next task
-- FAIL → Fix issues in `action_required`, spawn QA again
+### Pipeline Activation
+
+1. Check if `.aid/pipeline/` exists — if not, init from `.claude/templates/pipeline/`
+2. Set `pipeline_status: "running"`, `current_step: "CODE_REVIEW"`, `phase: 4`
+3. Follow `.claude/skills/dev-pipeline/SKILL.md` for the full loop
+4. Code reviews use an isolated **pipeline-review-agent** sub-agent (no session context)
+5. On PASS through all steps → auto-advance to Phase 5
+
+### Escalation
+
+If any step hits max iterations, pipeline stops and escalates to the human. Don't try to force past it.
+
+See: `.claude/skills/dev-pipeline/SKILL.md` for full pipeline spec.
 
 ---
 

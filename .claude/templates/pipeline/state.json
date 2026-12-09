@@ -1,0 +1,15 @@
+{
+  "pipeline_status": "idle",
+  "current_step": null,
+  "phase": null,
+  "iterations": {
+    "code_review": 0,
+    "test_fix": 0,
+    "test_review": 0,
+    "api_fix": 0,
+    "e2e_fix": 0
+  },
+  "last_review_result": null,
+  "started_at": null,
+  "last_updated": null
+}

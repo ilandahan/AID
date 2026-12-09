@@ -373,7 +373,7 @@ Claude MUST update `.aid/context.json` when:
 | 2 | `skills/system-architect/`, `skills/aid-tech-spec/` |
 | 3 | `skills/aid-impl-plan/` **(Consolidation → Breakdown → Jira)** |
 | 4 | `skills/atomic-design/`, `skills/atomic-page-builder/` |
-| 4-5 | `skills/code-review/`, `skills/test-driven/` |
+| 4-5 | `skills/code-review/`, `skills/test-driven/`, `skills/dev-pipeline/` |
 | All | `skills/phase-enforcement/`, `skills/context-tracking/` |
 
 ---
@@ -388,6 +388,7 @@ Sub-agents are spawned to perform isolated, specialized tasks. They receive NO c
 | **reflection-agent** | Quality evaluation for all outputs | Automatic (Quality Check) |
 | **qa-validator-agent** | Task completion validation | QA gate hook (Phase 4) |
 | **phase-review-agent** | Phase gate validation | `/gate-check` command |
+| **pipeline-review-agent** | Objective code/test review in dev pipeline | Automatic (Phase 4-5 pipeline) |
 
 **Location:** `.claude/agents/` (single source of truth)
 
@@ -402,6 +403,7 @@ Sub-agents are spawned to perform isolated, specialized tasks. They receive NO c
 .aid/state.json      - Phase state (starts at Phase 0: Discovery)
 .aid/context.json    - Work context (current task, step, progress)
 .aid/qa/             - QA criteria files for task validation
+.aid/pipeline/       - Dev pipeline state, config, and logs (auto-created Phase 4+)
 
 # Phase Outputs
 docs/research/       - Phase 0 outputs (research-report.md, traceability-matrix.md)

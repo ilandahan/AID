@@ -1,0 +1,16 @@
+{
+  "max_iterations": {
+    "code_review": 3,
+    "test_fix": 5,
+    "test_review": 3,
+    "api_fix": 5,
+    "e2e_fix": 5
+  },
+  "test_commands": {
+    "unit": "npm test",
+    "integration": "npm test -- --testPathPattern=integration",
+    "e2e": "npx playwright test",
+    "coverage": "npm test -- --coverage"
+  },
+  "auto_advance_phase": true
+}
