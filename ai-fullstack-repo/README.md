@@ -10,6 +10,100 @@
 
 </div>
 
+---
+
+## 🚀 Easy Setup Guide (No Technical Knowledge Required)
+
+This section is for anyone who wants to use AID - no programming experience needed!
+
+### What is AID?
+
+AID (AI Development Methodology) helps you build software with AI assistance. You describe what you want, and Claude guides you through building it step-by-step.
+
+### What You Need
+
+1. **Claude Code** - The AI assistant that will help you (choose one):
+   - [Claude Code Desktop App](https://claude.ai/download) - Easiest option, just download and install
+   - Claude Code Terminal - For those comfortable with command line
+
+2. **This AID folder** - Download it from GitHub
+
+### Step-by-Step Installation
+
+#### Option A: Using Claude Code Desktop App (Recommended)
+
+1. **Download Claude Code Desktop**
+   - Go to [claude.ai/download](https://claude.ai/download)
+   - Download for your system (Windows/Mac)
+   - Install it like any other app
+
+2. **Download AID**
+   - Click the green "Code" button on this GitHub page
+   - Click "Download ZIP"
+   - Extract the ZIP file to a folder (e.g., `Documents/AID`)
+
+3. **Open AID in Claude Code**
+   - Open Claude Code Desktop
+   - Click "Open Folder" or drag the AID folder into Claude Code
+   - You should see the files in the sidebar
+
+4. **Run Setup**
+   - In the chat, type: `/setup`
+   - Press Enter
+   - Claude will guide you through everything!
+
+#### Option B: Using Claude Code in Terminal
+
+1. **Install Claude Code CLI**
+   ```bash
+   npm install -g @anthropic-ai/claude-code
+   ```
+
+2. **Download AID**
+   ```bash
+   git clone https://github.com/ilandahan/AID.git
+   cd AID
+   ```
+
+3. **Open Claude Code**
+   ```bash
+   claude
+   ```
+
+4. **Run Setup**
+   - Type: `/setup`
+   - Press Enter
+   - Follow the instructions
+
+### What Happens During Setup?
+
+When you type `/setup`, Claude will:
+
+1. ✅ Check what's already installed on your computer
+2. ✅ Offer to install any missing tools (you can say yes or no)
+3. ✅ Install the required packages
+4. ✅ Help you set up your API tokens (optional, with instructions)
+5. ✅ Run tests to make sure everything works
+6. ✅ Give you a summary of what to do next
+
+**The entire process takes about 5-10 minutes.**
+
+### After Setup
+
+Once setup is complete:
+- Type `/good-morning` each day to start working
+- Type `/phase` to see where you are in the process
+- Just tell Claude what you want to build!
+
+### Need Help?
+
+If something doesn't work:
+- Just describe the problem to Claude
+- Paste any error messages you see
+- Claude will help you fix it
+
+---
+
 ## Overview
 
 A comprehensive framework for AI-enhanced software development that systematizes the entire journey from raw content discovery through deployment. This methodology leverages Claude Code with MCP integrations to create repeatable, scalable processes for complex software projects.
@@ -17,6 +111,9 @@ A comprehensive framework for AI-enhanced software development that systematizes
 ## Key Features
 
 - **End-to-End Workflow** - From PRD to production
+- **Phase Gates** ⭐ - Enforced phase progression with human approval
+- **Context Tracking** ⭐ - Always know where you left off
+- **Morning Startup** ⭐ - `/good-morning` routine for daily continuity
 - **MCP Integrations** - Jira, GitHub, Figma built-in
 - **Atomic Design System** - Figma-to-code automation
 - **TDD Methodology** - Comprehensive testing framework
@@ -37,47 +134,164 @@ A comprehensive framework for AI-enhanced software development that systematizes
 
 See [DEPENDENCIES.md](DEPENDENCIES.md) for complete dependency documentation.
 
-## Quick Start
+---
+
+## Technical Installation (For Developers)
+
+### Quick Start
 
 ```bash
 # Clone and install
-git clone https://github.com/your-org/ai-fullstack-methodology.git
-cd ai-fullstack-methodology
+git clone https://github.com/ilandahan/AID.git
+cd AID
 ./install.sh
 
-# Or manual setup
+# Or use make
 make install
 ```
 
-> ⚠️ **Important:** After initial installation, restart Claude Code in the project directory to load all MCP servers. Run `claude` or reopen the project in Claude Code.
+> ⚠️ **Important:** After installation, restart Claude Code to load MCP servers.
 
-## Development Phases
+## Project Setup Guide
+
+### Recommended Structure: AID + Project in Parallel Folders
 
 ```
-┌─────────────────────────────────────────────────────────────────────────┐
-│                    AI FULL STACK DEVELOPMENT FLOW                        │
-├─────────────────────────────────────────────────────────────────────────┤
-│                                                                          │
-│  ┌──────────┐    ┌──────────┐    ┌──────────┐    ┌──────────────────┐  │
-│  │  Phase 1 │    │  Phase 2 │    │  Phase 3 │    │     Phase 4      │  │
-│  │ Discovery│───▶│   PRD    │───▶│Tech Spec │───▶│  Jira Breakdown  │  │
-│  └──────────┘    └──────────┘    └──────────┘    └──────────────────┘  │
-│       │                                                    │             │
-│       │                                                    ▼             │
-│  Raw Content                                    ┌──────────────────┐    │
-│  Gathering                                      │     Phase 5      │    │
-│                                                 │   Development    │    │
-│                                                 └──────────────────┘    │
-│                                                          │              │
-│       ┌──────────────────────────────────────────────────┘              │
-│       ▼                                                                  │
-│  ┌──────────┐    ┌──────────┐    ┌──────────┐                          │
-│  │  Phase 6 │    │  Phase 7 │    │  Phase 8 │                          │
-│  │   Test   │───▶│  Review  │───▶│  Deploy  │                          │
-│  └──────────┘    └──────────┘    └──────────┘                          │
-│                                                                          │
-└─────────────────────────────────────────────────────────────────────────┘
+📁 workspace/
+├── 📁 AID/                    ← This repository (methodology & tools)
+│   ├── .claude/commands/
+│   ├── skills/
+│   ├── CLAUDE.md
+│   └── ...
+│
+└── 📁 my-project/             ← Your project (separate folder)
+    ├── .claude → ../AID/.claude        ← Symbolic link
+    ├── CLAUDE.md → ../AID/CLAUDE.md    ← Symbolic link
+    ├── .aid/                           ← Your project state
+    │   ├── state.json
+    │   └── context.json
+    ├── src/
+    └── ...
 ```
+
+### Step-by-Step Setup
+
+#### 1. Clone AID Repository
+
+```bash
+cd ~/workspace  # or your preferred location
+git clone https://github.com/ilandahan/AID.git
+```
+
+#### 2. Create Your Project Folder
+
+```bash
+mkdir my-project
+cd my-project
+```
+
+#### 3. Create Symbolic Links to AID
+
+**Mac / Linux:**
+```bash
+ln -s ../AID/.claude .claude
+ln -s ../AID/CLAUDE.md CLAUDE.md
+ln -s ../AID/skills skills
+```
+
+**Windows (PowerShell as Administrator):**
+```powershell
+New-Item -ItemType SymbolicLink -Path ".claude" -Target "..\AID\.claude"
+New-Item -ItemType SymbolicLink -Path "CLAUDE.md" -Target "..\AID\CLAUDE.md"
+New-Item -ItemType SymbolicLink -Path "skills" -Target "..\AID\skills"
+```
+
+**Windows (Command Prompt as Administrator):**
+```cmd
+mklink /D .claude ..\AID\.claude
+mklink CLAUDE.md ..\AID\CLAUDE.md
+mklink /D skills ..\AID\skills
+```
+
+#### 4. Initialize Your Project with AID
+
+```bash
+# Open Claude Code in your project
+cd my-project
+claude
+
+# Initialize AID phases
+/aid-init
+```
+
+This creates `.aid/state.json` and `.aid/context.json` in your project folder.
+
+#### 5. Verify Setup
+
+```bash
+# Check symbolic links work
+ls -la .claude        # Should show link to ../AID/.claude
+cat CLAUDE.md         # Should display AID instructions
+
+# In Claude Code
+/phase               # Should show "Phase 1: PRD"
+/good-morning        # Should run startup routine
+```
+
+### Benefits of This Structure
+
+| Benefit | Description |
+|---------|-------------|
+| **Clean separation** | AID tools separate from your code |
+| **Easy updates** | `git pull` in AID folder updates all projects |
+| **Multiple projects** | Same AID serves many projects |
+| **Git-friendly** | Your project has its own Git history |
+
+### Updating AID
+
+When a new version of AID is released:
+
+```bash
+cd ~/workspace/AID
+git pull origin main
+```
+
+That's it! All projects using symbolic links automatically get the update.
+
+### Troubleshooting
+
+**Symbolic links not working?**
+- Windows: Run PowerShell/CMD as Administrator
+- Mac/Linux: Check path is correct with `ls -la`
+
+**Claude Code doesn't see commands?**
+- Restart Claude Code after creating links
+- Verify with `ls .claude/commands/`
+
+**Permission denied on Windows?**
+- Enable Developer Mode: Settings → Update & Security → For Developers → Developer Mode
+- Or run terminal as Administrator
+
+---
+
+## Development Phases (with Phase Gates)
+
+```
+Phase 1 ──► Gate ──► Phase 2 ──► Gate ──► Phase 3 ──► Gate ──► Phase 4 ──► Gate ──► Phase 5
+  PRD        ✓      Tech Spec     ✓      Breakdown     ✓        Dev          ✓      QA & Ship
+```
+
+| Phase | Input | Output | Gate Criteria |
+|-------|-------|--------|---------------|
+| **1. PRD** | Raw requirements | `docs/PRD.md` | Approved PRD with user stories |
+| **2. Tech Spec** | PRD | `docs/TECH-SPEC.md` | Approved architecture & APIs |
+| **3. Breakdown** | Tech Spec | Jira issues | Epics, Stories, Tasks created |
+| **4. Development** | Tasks | Working code | Tests pass, code reviewed |
+| **5. QA & Ship** | Code | Production | Coverage met, deployed |
+
+**⚠️ Phase Gates are enforced - you cannot skip phases or do work out of order.**
+
+See `docs/PHASE-GATES.md` for complete phase system documentation.
 
 ## Directory Structure
 
@@ -86,46 +300,58 @@ ai-fullstack-methodology/
 ├── .mcp.json                  # MCP server configuration
 ├── .env.example               # Environment variables template
 ├── .gitignore                 # Git ignore rules
-├── package.json               # npm dependencies (full E2E stack)
+├── CLAUDE.md                  # Claude Code instructions
+├── package.json               # npm dependencies
 ├── tsconfig.json              # TypeScript configuration
 ├── jest.config.js             # Jest testing configuration
 ├── jest.setup.js              # Jest setup file
-├── docker-compose.yml         # Docker services (PostgreSQL, pgAdmin)
+├── docker-compose.yml         # Docker services
 ├── Dockerfile                 # Application container
 ├── DEPENDENCIES.md            # Complete dependency documentation
-├── .claude/                   # Claude Code configuration
-│   └── settings.json          # Claude-specific settings
-├── docs/                      # Methodology documentation
-│   ├── phases/                # Phase-by-phase guides
-│   └── prompts/               # 7-component prompt templates
+│
+├── .claude/commands/          # Slash commands ⭐
+│   ├── good-morning.md        # /good-morning (daily startup)
+│   ├── context.md             # /context (show work context)
+│   ├── context-update.md      # /context-update
+│   ├── aid-init.md            # /aid-init
+│   ├── phase.md               # /phase
+│   ├── gate-check.md          # /gate-check
+│   ├── phase-approve.md       # /phase-approve
+│   └── phase-advance.md       # /phase-advance
+│
+├── docs/                      # Documentation
+│   ├── PHASE-GATES.md         # Phase gate system ⭐
+│   ├── MORNING-STARTUP.md     # Daily workflow ⭐
+│   ├── WORK-CONTEXT-TRACKER.md # Context tracking ⭐
+│   ├── mcp-setup.md           # MCP configuration
+│   ├── phases/                # Phase guides
+│   └── prompts/               # Prompt templates
+│
 ├── skills/                    # Claude Code skills
+│   ├── phase-enforcement/     # Phase gate enforcement ⭐
+│   ├── context-tracking/      # Work context tracking ⭐
 │   ├── system-architect/      # Architecture & tech specs
 │   ├── atomic-design/         # Design system development
 │   ├── atomic-page-builder/   # Page composition
 │   ├── code-review/           # Code review automation
-│   ├── test-driven/           # TDD methodology
-│   └── commands/              # Slash commands
-│       ├── start-project.md   # /start-project
-│       ├── phase.md           # /phase
-│       ├── prd.md             # /prd
-│       ├── tech-spec.md       # /tech-spec
-│       ├── jira-breakdown.md  # /jira-breakdown
-│       ├── test-review.md     # /test-review
-│       └── code-review.md     # /code-review
+│   └── test-driven/           # TDD methodology
+│
 ├── integrations/              # MCP integration guides
 │   ├── jira/                  # Jira setup guide
 │   ├── github/                # GitHub setup guide
 │   ├── figma/                 # Figma setup guide
 │   └── chrome-devtools/       # Chrome DevTools setup guide
-├── test-recordings/           # Browser test artifacts
-│   ├── screenshots/           # Test screenshots
-│   ├── videos/                # Screen recordings
-│   ├── traces/                # Performance traces
-│   └── reports/               # Test reports
+│
 ├── templates/                 # Project templates
+│   ├── .aid/                  # AID state templates ⭐
+│   │   ├── state.json.template
+│   │   └── context.json.template
 │   └── prd-template.md        # PRD template
+│
+├── test-recordings/           # Browser test artifacts
 ├── scripts/                   # Automation scripts
-│   └── init-project.sh        # Initialize new project
+│   ├── init-project.sh        # Initialize new project
+│   └── startup-check.sh       # Infrastructure check ⭐
 ├── install.sh                 # One-command installation
 └── Makefile                   # Build automation
 ```
@@ -135,8 +361,8 @@ ai-fullstack-methodology/
 ### Prerequisites
 
 - Node.js 18+ (React, Backend)
-- Python 3.10+ (Backend, Scripts)
-- PostgreSQL 14+ (Database)
+- Python 3.11+ (Backend, Scripts)
+- PostgreSQL 16+ (Database)
 - Docker (optional, for services)
 - Claude Code CLI
 - Chrome/Chromium (for Chrome DevTools MCP)
@@ -205,17 +431,46 @@ claude "/start-project my-new-project"
 
 ### Available Commands
 
-Commands are defined in `skills/commands/`:
+Commands are defined in `.claude/commands/`:
 
+#### Daily Workflow ⭐
+| Command | Description |
+|---------|-------------|
+| `/good-morning` | Morning startup - check MCPs, load context, continue |
+| `/context` | Show current work context (tasks + steps) |
+| `/context-update` | Update context manually |
+
+#### Phase Management ⭐
+| Command | Description |
+|---------|-------------|
+| `/aid-init` | Initialize project with AID phases |
+| `/phase` | Show current phase status |
+| `/gate-check` | Check if ready to advance to next phase |
+| `/phase-approve` | Human sign-off for current phase |
+| `/phase-advance` | Move to next phase |
+
+#### Testing ⭐
+| Command | Description |
+|---------|-------------|
+| `/aid-test` | Run full methodology test suite |
+
+#### Project Setup Commands
+| Command | Description |
+|---------|-------------|
+| `/start-project [name]` | Initialize new project with methodology |
+| `/link-project [path]` | Link existing project to AID via symbolic links |
+
+#### Development Commands
 | Command | Description | Phase |
 |---------|-------------|-------|
-| `/start-project [name]` | Initialize new project with methodology | Setup |
-| `/phase [1-8]` | Navigate to specific phase | Any |
-| `/prd [feature]` | Generate Product Requirements Document | 2 |
-| `/tech-spec [feature]` | Create technical specification | 3 |
-| `/jira-breakdown [feature]` | Generate Jira project structure | 4 |
-| `/test-review [path]` | Review test quality | 6 |
-| `/code-review [path]` | Review code changes | 7 |
+| `/prd [feature]` | Generate Product Requirements Document | 1 |
+| `/tech-spec [feature]` | Create technical specification | 2 |
+| `/jira-breakdown [feature]` | Generate Jira project structure | 3 |
+| `/design-system` | Build design system from Figma | 4 |
+| `/build-page` | Compose pages from components | 4 |
+| `/write-tests` | Write tests (TDD) | 4 |
+| `/test-review [path]` | Review test quality | 5 |
+| `/code-review [path]` | Review code changes | 5 |
 
 ### Example Workflow
 
@@ -224,16 +479,40 @@ Commands are defined in `skills/commands/`:
 ./scripts/init-project.sh my-app
 cd my-app
 
-# 2. Start development server
-npm run dev
+# 2. Initialize AID phases
+/aid-init
 
-# 3. Begin workflow
-claude "/phase 1"        # Discovery
-claude "/prd user-auth"  # Generate PRD
-claude "/tech-spec user-auth"  # Technical spec
-claude "/phase 5"        # Start development
-claude "/test-review"    # Review tests
-claude "/code-review"    # Review code
+# 3. Every morning
+/good-morning
+
+# This shows:
+# - MCP status (Figma, Jira, GitHub)
+# - Current phase
+# - Where you left off (task + step)
+# - Options to continue
+
+# 4. Work through phases
+/prd user-auth           # Phase 1: Create PRD
+/phase-approve           # Human sign-off
+/phase-advance           # Move to Phase 2
+
+/tech-spec user-auth     # Phase 2: Tech Spec
+/phase-approve
+/phase-advance
+
+/jira-breakdown          # Phase 3: Create Jira issues
+/phase-approve
+/phase-advance
+
+# Phase 4: Development (now code is allowed)
+/context                 # See current task
+/write-tests             # TDD
+# ... implement ...
+/context-update step done
+
+# Phase 5: QA & Ship
+/test-review
+/code-review
 ```
 
 ## Phases in Detail
@@ -375,6 +654,8 @@ claude mcp add chrome-devtools npx chrome-devtools-mcp@latest
 
 | Skill | Description |
 |-------|-------------|
+| `phase-enforcement` | Phase gate enforcement (blocks work out of order) ⭐ |
+| `context-tracking` | Work context tracking (tasks, steps, progress) ⭐ |
 | `system-architect` | Architecture design, tech specs, API patterns |
 | `atomic-design` | Design system from Figma, tokens extraction |
 | `atomic-page-builder` | Page composition from existing components |
@@ -383,14 +664,33 @@ claude mcp add chrome-devtools npx chrome-devtools-mcp@latest
 
 ### Slash Commands
 
+#### Daily Workflow ⭐
 | Command | Description |
 |---------|-------------|
-| `/start-project` | Initialize new project with methodology |
-| `/phase` | Navigate to specific development phase |
-| `/prd` | Generate Product Requirements Document |
+| `/good-morning` | Morning startup routine |
+| `/context` | Show current work context |
+| `/context-update` | Update context manually |
+
+#### Phase Management ⭐
+| Command | Description |
+|---------|-------------|
+| `/aid-init` | Initialize AID phases |
+| `/phase` | Show current phase |
+| `/gate-check` | Check gate criteria |
+| `/phase-approve` | Human sign-off |
+| `/phase-advance` | Advance to next phase |
+
+#### Development
+| Command | Description |
+|---------|-------------|
+| `/start-project` | Initialize new project |
+| `/prd` | Generate PRD |
 | `/tech-spec` | Create technical specification |
-| `/jira-breakdown` | Generate Jira project structure |
-| `/test-review` | Review test quality and coverage |
+| `/jira-breakdown` | Generate Jira structure |
+| `/design-system` | Build design system from Figma |
+| `/build-page` | Compose pages from components |
+| `/write-tests` | Write tests (TDD) |
+| `/test-review` | Review test quality |
 | `/code-review` | Review code changes |
 
 ## Contributing
