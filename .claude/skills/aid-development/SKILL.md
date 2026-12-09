@@ -91,6 +91,15 @@ RED (failing test) → GREEN (make pass) → REFACTOR (clean up) → REPEAT
  */
 ```
 
+### Watchlist — Pair Code With Same-PR Documentation (low confidence, 1 sample)
+
+> Hypothesis awaiting more data before promotion.
+
+- Add inline comments explaining non-obvious **WHY** at the function/block level.
+- Write task-closure notes that record concrete implementation details (key files touched, decisions made, deviations from plan) rather than restating the task title.
+
+*(Watchlist: 1 session; needs 2+ recurrences before promotion)*
+
 ## QA Gate Enforcement
 
 ### Per-Task Flow
@@ -132,6 +141,60 @@ criteria:
 2. Fix each issue in `action_required`
 3. Re-spawn QA
 4. Repeat until PASS or max cycles
+
+---
+
+## Team Mode — PM Sprint Management (MANDATORY for PM role)
+
+**ALWAYS ask the user before starting PM sprint management**, whether invoked in PM role during Phase 4 or natural language (e.g., "plan the sprint", "review sprint outcomes").
+
+Use the AskUserQuestion tool:
+- Question: "Would you like to run PM specialist agents for sprint management?"
+- Option 1: "Team of Agents (Recommended)" — 4 specialists: sprint planning, intent validation, scope guarding, sprint review
+- Option 2: "Solo Mode" — single agent handles everything (faster, less rigorous)
+
+### Agent Pipeline (Team Mode)
+
+```
+Sprint Planner ──► [🚪 PM APPROVES PLAN] ──► Intent Validator ──┐
+                                              Scope Guardian   ───┤──► (debate) ──► Sprint Reviewer
+                                                [Stage 2: parallel]                   [Stage 3]
+```
+
+| Step | Agent | Sub-Phase | When Triggered | Output |
+|------|-------|-----------|----------------|--------|
+| 1 | phase4-sprint-planner | 4a | Sprint start | Sprint Plan (JSON) with [SP-XXX] IDs |
+| 🚪 | PM approves sprint plan | — | — | — |
+| 2a | phase4-intent-validator | 4b | Per completed task | Intent Report (JSON) with [IV-XXX] IDs |
+| 2b | phase4-scope-guardian | 4b | Per completed task | Scope Report (JSON) with [SG-XXX] IDs |
+| 3 | phase4-sprint-reviewer | 4c | Sprint end | Sprint Review (JSON) with [SR-XXX] IDs |
+
+### Spawning Details
+
+All agents: `Task(subagent_type: "general-purpose", model: "opus")`
+
+**Stage 1 — Sprint Planning** (at sprint start):
+- Pass `{{TASK_BREAKDOWN}}`, `{{PRD_PRIORITIES}}`, `{{SPRINT_CAPACITY}}`, `{{PREVIOUS_SPRINT_OUTCOMES}}`
+- Accounts for TDD overhead (~30%), review/QA (~20%), ceremonies (~10%)
+
+**[🚪 HUMAN GATE]**: PM approves sprint plan before development begins.
+
+**Stage 2 — Per-Task Validation** (after each task completes, run in parallel):
+- Intent Validator: `{{PRD_EXCERPT}}`, `{{TASK_DESCRIPTION}}`, `{{MODIFIED_FILES}}`, `{{SPRINT_GOALS}}`, `{{ACCEPTANCE_CRITERIA}}`
+- Scope Guardian: `{{PRD_EXCERPT}}`, `{{TASK_DESCRIPTION}}`, `{{MODIFIED_FILES}}`, `{{SPRINT_GOALS}}`, `{{SCOPE_IN}}`, `{{SCOPE_OUT}}`
+- **Debate**: Cross-reference — "missing feature" (intent) vs "intentionally out-of-scope" (scope)
+
+**Stage 3 — Sprint Review** (at sprint end):
+- Pass `{{SPRINT_PLAN}}`, `{{COMPLETED_TASKS}}`, `{{REMAINING_TASKS}}`, `{{BLOCKERS}}`
+- Sprint Reviewer output feeds next sprint's `{{PREVIOUS_SPRINT_OUTCOMES}}`
+
+### Integration with Existing QA Gate
+
+PM agents complement the existing per-task QA gate:
+1. Developer completes task → existing QA validator checks quality
+2. Intent Validator checks business intent alignment (new)
+3. Scope Guardian checks scope boundaries (new)
+4. All three must pass for task to be considered complete
 
 ---
 

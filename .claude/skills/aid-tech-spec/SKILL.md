@@ -94,6 +94,64 @@ Exit: Tech spec complete, architecture documented, API contracts defined, data m
 | Risk | Impact | Mitigation |
 ```
 
+## Team Mode — PM Tech Spec Review (MANDATORY for PM role)
+
+**ALWAYS ask the user before starting PM tech spec review work**, whether invoked via `/tech-spec` in PM role or natural language.
+
+Use the AskUserQuestion tool:
+- Question: "Would you like to run a team of specialist agents for this tech spec review?"
+- Option 1: "Team of Agents (Recommended)" — 3 specialists: requirements tracing, trade-off analysis, PM review
+- Option 2: "Solo Mode" — single agent handles everything (faster, less rigorous)
+
+### Agent Pipeline (Team Mode)
+
+```
+Requirements Tracer ──┐
+                      ├──► (debate) ──► Tech Spec PM Reviewer
+Trade-Off Analyzer ───┘
+   [Stage 1: parallel]                   [Stage 2: synthesis]
+```
+
+| Step | Agent | Input | Output |
+|------|-------|-------|--------|
+| 1a | phase2-requirements-tracer | PRD + Tech Spec | Coverage Matrix (JSON) with [RT-XXX] IDs |
+| 1b | phase2-trade-off-analyzer | PRD + Tech Spec | Trade-Off Assessment (JSON) with [TA-XXX] IDs |
+| 2 | phase2-techspec-pm-reviewer | Stage 1 outputs + debate | PM Verdict (JSON) with [TSR-XXX] IDs |
+
+### Spawning Details
+
+All agents: `Task(subagent_type: "general-purpose", model: "opus")`
+
+**Stage 1 — Parallel Analysis** (both run simultaneously):
+- Both receive: `{{FEATURE_NAME}}`, `{{PRD_DOCUMENT}}` (from `docs/prd/*.md`), `{{TECH_SPEC_DOCUMENT}}` (from `docs/tech-spec/*.md`)
+- Requirements Tracer → produces coverage matrix
+- Trade-Off Analyzer → produces business impact assessment
+
+**Debate** (after Stage 1):
+- Cross-reference: Do uncovered requirements align with identified trade-offs?
+- Synthesize into debate transcript
+
+**Stage 2 — PM Review**:
+- Pass `{{STAGE1_OUTPUTS}}` — both Stage 1 reports
+- Pass `{{DEBATE_TRANSCRIPT}}` — cross-reference analysis
+- Pass `{{FEATURE_NAME}}`, `{{PRD_DOCUMENT}}`, `{{TECH_SPEC_DOCUMENT}}`
+
+### Revision Loop
+
+If the PM Reviewer returns `verdict: "REQUEST_CHANGES"`:
+1. Present action items to the user
+2. After tech spec revisions, re-run Stage 1 with updated tech spec
+3. Max 2 revision cycles
+
+### Final Output
+
+Save artifacts to:
+- `docs/tech-spec/reviews/requirements-trace-YYYY-MM-DD.md`
+- `docs/tech-spec/reviews/trade-off-analysis-YYYY-MM-DD.md`
+- `docs/tech-spec/reviews/pm-review-YYYY-MM-DD.md`
+
+---
+
 ## Role Guidance
 
 | Role | Focus |

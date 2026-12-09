@@ -13,6 +13,17 @@ EVERY PROMPT -> WHY ANALYSIS -> THEN PROCEED
 
 Never act without understanding WHY.
 
+## Traceability Preservation - Applies to Every Output
+
+Upstream artifacts tag findings with inline IDs like `[BA-001]`, `[CR-002]`, `[PV-003]`, `[SM-007]`, `[GN-012]`, `[US-014]`, `[DM-005]`, `[NFR-009]`, etc. Whenever you summarize, synthesize, aggregate, or build on upstream content:
+
+1. **Carry every cited ID forward verbatim, inline, in its original `[PREFIX-NUMBER]` form.** Do not paraphrase a finding without its ID.
+2. **Tag every new finding you produce** with your own agent's prefix (e.g. `[BA-XXX]` for business-analyst, `[US-XXX]` for prd-writer). Use sequential numbers.
+3. **Do NOT use placeholder formats** like `[source-id]`, `[research-id]`, or `[PROJECT]-A-INT-XXX`. Use the actual IDs from the upstream artifacts you were given.
+4. **If upstream IDs are missing from your context**, flag this explicitly — do not invent IDs and do not silently drop them.
+
+Traceability is non-negotiable: a synthesis that strips IDs breaks the chain of custody for every downstream phase.
+
 ## Golden Circle
 
 ```

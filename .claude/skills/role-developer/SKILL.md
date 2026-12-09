@@ -118,3 +118,9 @@ await waitFor(() => result !== undefined);
 - [ ] Edge cases covered
 - [ ] Files < 400 lines
 - [ ] Multi-layer validation
+
+## Watchlist — Phase 4 Practices (low confidence, 1 sample)
+
+> Hypotheses awaiting more data before promotion. Not yet validated practices.
+
+- **Anchor each task in parent context first** — Before coding, read the epic and story the task belongs to so requirements, constraints, and dependencies are loaded into working memory. *(Watchlist: 1 session, rating 5.0; needs 3+ corroborating sessions)*

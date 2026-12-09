@@ -150,6 +150,64 @@ grep -rn "sk_live\|pk_live\|AKIA" tests/
 - [Issue]: [Workaround]
 ```
 
+## Team Mode — PM Acceptance & Release (MANDATORY for PM role)
+
+**ALWAYS ask the user before starting PM acceptance/release work**, whether invoked in PM role during Phase 5 or natural language (e.g., "validate acceptance", "certify release", "run retrospective").
+
+Use the AskUserQuestion tool:
+- Question: "Would you like to run PM specialist agents for acceptance testing and release?"
+- Option 1: "Team of Agents (Recommended)" — 4 specialists: UAT coordination, acceptance validation, release certification, retrospective
+- Option 2: "Solo Mode" — single agent handles everything (faster, less rigorous)
+
+### Agent Pipeline (Team Mode)
+
+```
+UAT Coordinator ──► Acceptance Validator ──► Release Certifier ──► [═══ DEPLOY ═══] ──► Release Retrospective
+   [Stage 1]          [Stage 2]               [Stage 3]                                    [Stage 4]
+```
+
+| Step | Agent | Sub-Phase | Input | Output |
+|------|-------|-----------|-------|--------|
+| 1 | phase5-uat-coordinator | 5a | PRD + user stories + original problem | UAT Plan (JSON) with [UAT-XXX] IDs |
+| 2 | phase5-acceptance-validator | 5b | UAT plan + test results + ACs | Validation Matrix (JSON) with [AV-XXX] IDs |
+| 3 | phase5-release-certifier | 5c | Validation matrix + release notes draft + original problem | Release Certification (JSON) with [RC-XXX] IDs |
+| 🚪 | PM approves release / DEPLOYMENT HAPPENS | — | — | — |
+| 4 | phase5-release-retrospective | 5d | PRD + sprint reviews + release cert + original problem + discovery doc | Retrospective (JSON) with [RR-XXX] IDs |
+
+### Spawning Details
+
+All agents: `Task(subagent_type: "general-purpose", model: "opus")`
+
+**Stage 1 — UAT Planning**:
+- Pass `{{FEATURE_NAME}}`, `{{PRD_DOCUMENT}}`, `{{USER_STORIES}}`, `{{ORIGINAL_PROBLEM}}`
+- Design persona-based scenarios at P1/P2/P3 priorities
+
+**Stage 2 — Acceptance Validation**:
+- Pass `{{FEATURE_NAME}}`, `{{UAT_PLAN}}` (Stage 1), `{{TEST_RESULTS}}`, `{{ACCEPTANCE_CRITERIA}}`
+- Each AC scored: MET / PARTIAL / NOT_MET with evidence
+
+**Stage 3 — Release Certification**:
+- Pass `{{FEATURE_NAME}}`, `{{VALIDATION_MATRIX}}` (Stage 2), `{{RELEASE_NOTES_DRAFT}}`, `{{ORIGINAL_PROBLEM}}`
+- Decision: GO (≥90% AC, 0 blockers) / CONDITIONAL_GO (70-89%) / NO_GO (<70% or blockers)
+
+**[🚪 DEPLOYMENT GATE]**: PM approves release. Deployment happens.
+
+**Stage 4 — Release Retrospective** (post-deployment):
+- Pass `{{FEATURE_NAME}}`, `{{PRD_DOCUMENT}}`, `{{SPRINT_REVIEWS}}`, `{{RELEASE_CERTIFICATION}}`, `{{ORIGINAL_PROBLEM}}`, `{{DISCOVERY_DOCUMENT}}`
+- Traces back to Phase 0 success metrics: baseline → target → actual
+- Gap analysis: PRD vs shipped
+
+### Final Output
+
+Save artifacts to:
+- `docs/qa/uat-plan-YYYY-MM-DD-{feature}.md`
+- `docs/qa/acceptance-validation-YYYY-MM-DD.md`
+- `docs/qa/release-certification-YYYY-MM-DD.md`
+- `docs/qa/release-notes-YYYY-MM-DD-{feature}.md`
+- `docs/qa/release-retrospective-YYYY-MM-DD-{feature}.md`
+
+---
+
 ## Common Pitfalls
 
 | Pitfall | Fix |

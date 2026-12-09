@@ -220,6 +220,72 @@ For each issue, add:
 
 ---
 
+## Team Mode — PM Implementation Planning (MANDATORY for PM role)
+
+**ALWAYS ask the user before starting PM implementation planning**, whether invoked via `/impl-plan` in PM role or natural language.
+
+Use the AskUserQuestion tool:
+- Question: "Would you like to run a team of specialist agents for implementation planning?"
+- Option 1: "Team of Agents (Recommended)" — 4 specialists in pipeline: contradiction resolution, consolidation, Epic/Story mapping, coverage verification
+- Option 2: "Solo Mode" — single agent handles everything (faster, less rigorous)
+
+### Agent Pipeline (Team Mode)
+
+```
+Contradiction Resolver ──► Spec Consolidator ──► [🚪 HUMAN GATE] ──► Epic/Story Mapper ──► Coverage Verifier
+     [Stage 1]                [Stage 2]                                 [Stage 3]             [Stage 4]
+```
+
+| Step | Agent | Sub-Phase | Input | Output |
+|------|-------|-----------|-------|--------|
+| 1 | phase3-contradiction-resolver | 3a | PRD + Tech Spec | Contradiction Log (JSON) with [CDR-XXX] IDs |
+| 2 | phase3-spec-consolidator | 3a | PRD + Tech Spec + contradiction log | Consolidated Spec (JSON) with [SC-XXX] IDs |
+| 🚪 | Human approval of consolidated spec | — | — | — |
+| 3 | phase3-epic-story-mapper | 3b | PRD + consolidated spec | Epic/Story Map (JSON) with [ESM-XXX] IDs |
+| 4 | phase3-coverage-verifier | 3c | PRD + Tech Spec + consolidated spec + Epic/Story map | Coverage Report (JSON) with [CV-XXX] IDs |
+
+### Spawning Details
+
+All agents: `Task(subagent_type: "general-purpose", model: "opus")`
+
+**Stage 1 — Contradiction Resolution**:
+- Pass `{{FEATURE_NAME}}`, `{{PRD_DOCUMENT}}`, `{{TECH_SPEC_DOCUMENT}}`
+- Resolution hierarchy: Research > PRD > Tech Spec
+
+**Stage 2 — Spec Consolidation**:
+- Pass `{{FEATURE_NAME}}`, `{{PRD_DOCUMENT}}`, `{{TECH_SPEC_DOCUMENT}}`
+- Pass `{{CONTRADICTION_LOG}}` — Stage 1 output
+- Rule: WHY/WHAT from PRD, HOW from Tech Spec
+
+**[🚪 HUMAN GATE]**: Present consolidated spec for user approval before Stage 3.
+
+**Stage 3 — Epic/Story Mapping**:
+- Pass `{{FEATURE_NAME}}`, `{{PRD_DOCUMENT}}`
+- Pass `{{CONSOLIDATED_SPEC}}` — Stage 2 output (human-approved)
+- Content boundary: PRD → Epics (WHY) + Stories (WHAT). NO technical HOW.
+
+**Stage 4 — Coverage Verification**:
+- Pass `{{FEATURE_NAME}}`, `{{PRD_DOCUMENT}}`, `{{TECH_SPEC_DOCUMENT}}`
+- Pass `{{CONSOLIDATED_SPEC}}`, `{{EPIC_STORY_MAP}}` — Stage 2+3 outputs
+- Target: 100% coverage (NO WORD LEFT BEHIND)
+
+### Revision Loop
+
+If the Coverage Verifier returns `verdict: "FAIL"` (<90%):
+1. Present gaps to user with recommended actions
+2. Re-spawn Epic/Story Mapper with gap info appended
+3. Re-verify (max 2 revision cycles)
+
+### Final Output
+
+Save artifacts to:
+- `docs/implementation-plan/contradiction-log-YYYY-MM-DD.md`
+- `docs/implementation-plan/consolidated-spec-YYYY-MM-DD-{feature}.md`
+- `docs/implementation-plan/epic-story-map-YYYY-MM-DD-{feature}.md`
+- `docs/implementation-plan/coverage-report-YYYY-MM-DD.md`
+
+---
+
 ## Lessons Learned
 
 1. **Stage enriched content** in `docs/implementation-plan/enriched-jiras/` before pushing to Jira

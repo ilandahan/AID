@@ -181,3 +181,11 @@ npm test -- --coverage
 | Order-dependent tests | Flaky | Make independent |
 | Over-mocking | Miss bugs | Real integrations (<20% mocking) |
 | Weak assertions | False positives | Assert exact values |
+
+## Watchlist — Test Maintenance (low confidence, 1 sample)
+
+> Hypothesis awaiting more data before promotion.
+
+- **Re-typecheck end-to-end tests when shared schemas change** — Treat schema/contract edits as a trigger to run type checks across all test layers in the same PR, so test code never lags behind source types.
+
+*(Watchlist: 1 session; surfaced via automated review)*

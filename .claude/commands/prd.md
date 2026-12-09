@@ -8,6 +8,12 @@ Generate a Product Requirements Document (PRD) for a feature.
 /prd [feature-name]
 ```
 
+## Before Starting
+
+This command triggers the **Team Mode prompt** defined in the PRD skill.
+Claude will ask whether to use a team of specialist agents or work solo.
+See `skills/aid-prd/SKILL.md` for the full agent pipeline.
+
 ## What It Does
 
 1. **Gathers Information**

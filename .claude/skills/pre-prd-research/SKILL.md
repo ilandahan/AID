@@ -9,6 +9,131 @@ description: Pre-PRD Research methodology combining Business Analysis, Creative 
 
 Every great product starts with deep understanding. Fall in love with the problem, not the solution.
 
+## Team Mode — Ask Before Starting (MANDATORY)
+
+**ALWAYS ask the user before starting pre-PRD research work**, whether invoked via `/discovery` or natural language.
+
+Use the AskUserQuestion tool:
+- Question: "Would you like to run a team of specialist agents for this research?"
+- Option 1: "Team of Agents (Recommended)" — 3 specialists work in parallel, then debate findings
+- Option 2: "Solo Mode" — single agent handles everything sequentially
+
+### Agent Pipeline (Team Mode — Stage 1)
+
+```
+┌─────────────────────────────┐
+│     STAGE 1: RESEARCH       │
+│        (in parallel)        │
+├─────────────────────────────┤
+│                             │
+│  Business    Competitive    │
+│  Analyst     Researcher     │
+│     │             │         │
+│     │   Problem   │         │
+│     │   Validator  │        │
+│     │       │      │        │
+│     ▼       ▼      ▼        │
+│  ┌───────────────────┐      │
+│  │     DEBATE        │      │
+│  │  (all 3 reports)  │      │
+│  └────────┬──────────┘      │
+│           ▼                 │
+│  ┌───────────────────┐      │
+│  │   SYNTHESIS       │      │
+│  │ (unified brief)   │      │
+│  └────────┬──────────┘      │
+│           │                 │
+└───────────┼─────────────────┘
+            │ auto-feeds into
+            ▼
+      Stage 2 (aid-discovery)
+```
+
+| Step | Agent | Runs | Input | Output (Artifact) |
+|------|-------|------|-------|--------------------|
+| 1a | phase0-business-analyst | Parallel | Problem + domain + context | `business-analysis.md` |
+| 1b | phase0-competitive-researcher | Parallel | Problem + domain + context | `competitive-landscape.md` |
+| 1c | phase0-problem-validator | Parallel | Problem + domain + context | `problem-validation.md` |
+| 2 | Debate | Sequential | All 3 reports | Debate transcript |
+| 3 | Synthesis | Sequential | Debate + reports | `research-synthesis.md` |
+
+### Spawning Details
+
+All agents: `Task(subagent_type: "general-purpose", model: "opus")`
+
+**Step 1 — Spawn 3 Agents IN PARALLEL:**
+
+Before spawning, extract these variables from the conversation:
+- `{{PROBLEM_STATEMENT}}` — The problem/idea being researched (user's exact words)
+- `{{DOMAIN_CONTEXT}}` — Domain/industry context
+- `{{USER_CONTEXT}}` — Any additional context the user provided
+- `{{EXISTING_RESEARCH}}` — Contents of `docs/research/` if any exist, otherwise "No existing research available."
+
+Spawn all 3 in a SINGLE message (parallel execution):
+```
+Task(prompt: [phase0-business-analyst/AGENT-PROMPT.md with variables], description: "Business analysis")
+Task(prompt: [phase0-competitive-researcher/AGENT-PROMPT.md with variables], description: "Competitive research")
+Task(prompt: [phase0-problem-validator/AGENT-PROMPT.md with variables], description: "Problem validation")
+```
+
+**Step 2 — Save Artifacts:**
+
+Parse each agent's JSON response. Save the `report` field to:
+- `docs/research/YYYY-MM-DD-[project]/business-analysis.md`
+- `docs/research/YYYY-MM-DD-[project]/competitive-landscape.md`
+- `docs/research/YYYY-MM-DD-[project]/problem-validation.md`
+
+**Step 3 — Debate (Main Agent Inline):**
+
+The main agent conducts the debate by reading all 3 reports and producing a structured debate transcript:
+
+1. **Agreements** — List findings that appear in 2+ reports (cross-reference IDs)
+2. **Contradictions** — List conflicting findings. For each:
+   - State both sides with their source IDs
+   - Evaluate evidence strength for each position
+   - Declare which position prevails and WHY
+3. **Weak Assumptions** — Challenge assumptions flagged by any agent, especially those rated UNCERTAIN or UNVALIDATED
+4. **Critical Gaps** — Important areas that NONE of the 3 reports covered adequately
+5. **Consensus Findings** — The strongest, most well-supported findings across all reports
+
+Save debate transcript to: `docs/research/YYYY-MM-DD-[project]/debate-transcript-stage1.md`
+
+The debate is conducted by the main orchestrating agent (not a sub-agent), because it requires cross-referencing all 3 reports simultaneously — which is the main agent's job as synthesizer.
+
+**Step 4 — Synthesis:**
+
+After debate, produce a unified Research Synthesis document that:
+- Combines key findings from all 3 reports with traceability IDs intact
+- Resolves contradictions identified in debate
+- Ranks findings by confidence and importance
+- Identifies remaining gaps and uncertainties
+- Provides a clear narrative: "Here is what we know, what we don't know, and what matters most"
+
+Save to: `docs/research/YYYY-MM-DD-[project]/research-synthesis.md`
+
+**Traceability ID Mapping:**
+
+Team Mode agents use short-form IDs (`[BA-001]`, `[CR-001]`, `[PV-001]`). Solo Mode uses long-form IDs (`PROJ-A-INT-001`). The synthesis must include a mapping table if both schemes exist:
+
+```markdown
+## ID Mapping (if mixing Solo + Team Mode artifacts)
+| Agent ID | Solo Mode Equivalent | Finding |
+|----------|---------------------|---------|
+| BA-003   | PROJ-A-MKT-001      | Market sizing finding |
+```
+
+If only Team Mode was used, no mapping is needed — the short-form IDs flow through all downstream phases.
+
+**Step 5 — Auto-Feed to Stage 2:**
+
+Pass the synthesis document to the `aid-discovery` skill as `{{RESEARCH_SYNTHESIS}}` input. Stage 2 begins automatically — no user intervention needed between stages.
+
+### Solo Mode
+
+If user selects Solo Mode, proceed with the existing methodology below (The Four Pillars, Activity A/B/C flow). All templates and frameworks remain available for single-agent use.
+
+---
+
 ## The Four Pillars
 
 | Pillar | Focus | Key Question |
@@ -235,6 +360,7 @@ Opportunity: [What to do]
 
 ## Output Location
 
+### Solo Mode
 ```
 docs/research/YYYY-MM-DD-[project]/
   research-report.md
@@ -244,3 +370,19 @@ docs/research/YYYY-MM-DD-[project]/
   ideation/
   opportunities/
 ```
+
+### Team Mode
+```
+docs/research/YYYY-MM-DD-[project]/
+  business-analysis.md            ← Stage 1: Business Analyst artifact
+  competitive-landscape.md        ← Stage 1: Competitive Researcher artifact
+  problem-validation.md           ← Stage 1: Problem Validator artifact
+  debate-transcript-stage1.md     ← Stage 1: Debate transcript
+  research-synthesis.md           ← Stage 1: Unified synthesis
+  stakeholder-map.md              ← Stage 2: Stakeholder Mapper artifact
+  go-nogo-assessment.md           ← Stage 2: Go/No-Go Assessor artifact
+  debate-transcript-stage2.md     ← Stage 2: Debate transcript
+  discovery-document.md           ← Stage 2: Final Phase 0 deliverable
+```
+
+See `aid-discovery/SKILL.md` Artifact Summary table for full details.
